@@ -1,0 +1,29 @@
+name: pileup
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: pileup
+      POSTGRES_PASSWORD: pileup
+    ports:
+      - "127.0.0.1:5436:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # over TCP, so it stays red until the first-start initialisation is over
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U pileup"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/
+      SERVER_ADDRESS: 0.0.0.0
+    ports:
+      - "127.0.0.1:8106:8106"
+volumes:
+  pgdata:

@@ -1,0 +1,70 @@
+@font-face { font-family: Overpass; font-weight: 400; font-display: swap; src: url(./fonts/overpass-latin-400-normal.woff2) format('woff2'); }
+@font-face { font-family: Overpass; font-weight: 700; font-display: swap; src: url(./fonts/overpass-latin-700-normal.woff2) format('woff2'); }
+@font-face { font-family: Overpass; font-weight: 900; font-display: swap; src: url(./fonts/overpass-latin-900-normal.woff2) format('woff2'); }
+@font-face { font-family: 'Overpass Mono'; font-weight: 400; font-display: swap; src: url(./fonts/overpass-mono-latin-400-normal.woff2) format('woff2'); }
+
+:root {
+  color-scheme: light dark;
+  --page: #e6e8e6; --plate: #fbfcfa; --ink: #15181a; --faint: #4b5257;
+  --asphalt: #33383d; --paint: #f3f3ea; --amber: #f7b500; --hazard-dark: #15181a;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --page: #101214; --plate: #1b1e21; --ink: #e9ebe6; --faint: #a9b0b4; --asphalt: #262a2e; --paint: #d9dbd2; }
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 17px/1.4 Overpass, sans-serif; font-variant-numeric: tabular-nums; }
+main { max-width: 1320px; margin: 0 auto; padding: 16px clamp(12px, 3vw, 32px) 40px; }
+
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; }
+h1 { margin: 0; font-weight: 900; font-size: 34px; }
+h1::after { content: ''; display: block; height: 8px; background: repeating-linear-gradient(-45deg, var(--amber) 0 8px, var(--hazard-dark) 8px 16px); }
+header p { margin: 0; max-width: 46em; }
+
+/* the temporary traffic sign that says what is going on; amber only when something is wrong */
+.sign { margin: 12px 0; padding: 10px 18px; min-height: 126px; background: var(--plate); border: 3px solid var(--ink); border-radius: 8px; display: flex; flex-direction: column; justify-content: center; }
+.sign strong { font-weight: 900; font-size: clamp(20px, 2.4vw, 30px); line-height: 1.2; text-wrap: balance; }
+.sign span { overflow-wrap: anywhere; }
+.sign.jam { background: var(--amber); color: #15181a; border-color: #15181a; }
+
+.controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px 20px; margin-bottom: 12px; }
+fieldset { display: flex; flex-wrap: wrap; border: 0; margin: 0; padding: 0; }
+legend { padding: 0; font-size: 14px; }
+fieldset label { position: relative; }
+fieldset input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+fieldset span { display: flex; align-items: center; min-height: 44px; padding: 0 14px; border: 2px solid var(--ink); margin: 0 -2px -2px 0; }
+fieldset input:checked + span { background: var(--ink); color: var(--page); font-weight: 700; }
+.field { display: flex; flex-direction: column; font-size: 14px; }
+select, .field input, button { min-height: 44px; font: inherit; color: var(--ink); background: var(--plate); border: 2px solid var(--ink); border-radius: 4px; padding: 0 12px; }
+.field input { width: 9em; }
+button { font-weight: 700; cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: default; }
+button.go { background: var(--amber); color: #15181a; border-color: #15181a; font-weight: 900; font-size: 19px; padding: 0 28px; }
+/* as wide with one button as with three, so the road does not move when a run starts */
+.actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-content: flex-start; gap: 8px; margin-left: auto; min-width: min(100%, 32em); }
+:focus-visible, fieldset input:focus-visible + span { outline: 3px solid var(--ink); outline-offset: 3px; }
+.refused { font-weight: 700; }
+
+.shown { margin: 0 0 6px; }
+canvas { display: block; width: 100%; touch-action: manipulation; }
+
+.trace { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-bottom: 8px; border-top: 3px solid var(--ink); padding-top: 8px; }
+.trace p { flex: 1 1 24em; margin: 0; min-height: 2.8em; font-size: 18px; }
+
+.legend { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 15px; }
+.legend li { display: flex; align-items: center; gap: 8px; }
+.legend i { flex: none; width: 26px; height: 14px; border: 3px solid var(--asphalt); background: var(--asphalt); }
+.legend .fast { background: linear-gradient(90deg, var(--paint) 3px, var(--asphalt) 3px 9px, var(--paint) 9px 12px, var(--asphalt) 12px); }
+.legend .stuck { background: repeating-linear-gradient(-45deg, var(--amber) 0 3px, var(--hazard-dark) 3px 5px); }
+.legend .barrier { width: 14px; height: 22px; border: 2px solid var(--ink); background: repeating-linear-gradient(-45deg, var(--amber) 0 5px, var(--hazard-dark) 5px 9px); }
+.legend .queued { background: repeating-linear-gradient(0deg, var(--asphalt) 0 1px, var(--paint) 1px 4px); }
+.legend .hollow { border: 2px dashed var(--ink); background: none; }
+
+@media (max-width: 600px) {
+  .sign { min-height: 232px; }
+  .actions { min-height: 96px; justify-content: flex-start; margin-left: 0; }
+  .trace p { min-height: 8.4em; }
+}
+
+footer { color: var(--faint); font-size: 15px; }
+pre { font-family: 'Overpass Mono', monospace; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
