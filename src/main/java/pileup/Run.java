@@ -4,14 +4,15 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import pileup.Event.Job;
 import pileup.Event.Outcome;
 import pileup.Event.Status;
@@ -186,8 +187,11 @@ public final class Run {
 
     private void runReport() {
         if (!settings.runsReport() || waitUntil(Settings.REPORT_AT_MS * 1000L, stopped)) return;
-        log.add(t -> new Event.JobStarted(t, Job.REPORT, 1));
-        reportActive = true;
+        synchronized (this) {
+            if (isStopped()) return;
+            log.add(t -> new Event.JobStarted(t, Job.REPORT, 1));
+            reportActive = true;
+        }
         Outcome outcome = Outcome.COMPLETED;
         String error = null;
         try {
@@ -210,7 +214,11 @@ public final class Run {
             for (int attempt = 1; attempt <= attempts; attempt++) {
                 if (attempt > 1 && waitUntil(log.now() + Settings.RETRY_PAUSE_MS * 1000L, migrationCancelled)) return;
                 int current = attempt;
-                log.add(t -> new Event.JobStarted(t, Job.MIGRATION, current));
+                // under the same monitor as a cancel, so no attempt is ever logged after one
+                synchronized (this) {
+                    if (migrationCancelled.getCount() == 0) return;
+                    log.add(t -> new Event.JobStarted(t, Job.MIGRATION, current));
+                }
                 try {
                     migration.execute(MIGRATION_SQL);
                     ended(Job.MIGRATION, attempt, Outcome.COMPLETED, null);
@@ -277,7 +285,7 @@ public final class Run {
             if (!reportActive) return false;
             steppedIn("cancelled the report");
         }
-        cancel(report);
+        cancelUntil(report, () -> reportActive);
         return true;
     }
 
@@ -288,27 +296,40 @@ public final class Run {
             steppedIn("cancelled the migration");
             migrationCancelled.countDown();
         }
-        cancel(migration);
+        cancelUntil(migration, () -> migrationActive);
         return true;
     }
 
     /** Ends the run now. Every request already sent still gets its ending. */
     public void stop() {
-        var toCancel = new ArrayList<Statement>();
+        List<Statement> requests;
         synchronized (this) {
             if (isStopped()) return;
             if (failure == null) steppedIn("stopped the run");
             stopped.countDown();
             migrationCancelled.countDown();
-            // the migration first: without the report it would get the table and go through
-            if (migrationActive) toCancel.add(migration);
-            if (reportActive) toCancel.add(report);
-            toCancel.addAll(inFlight);
+            requests = List.copyOf(inFlight);
         }
         synchronized (queued) {
             queued.forEach(Thread::interrupt);
         }
-        toCancel.forEach(this::cancel);
+        // the migration first: without the report it would get the table and go through
+        cancelUntil(migration, () -> migrationActive);
+        cancelUntil(report, () -> reportActive);
+        requests.forEach(this::cancel);
+    }
+
+    /** The driver ignores a cancel for a statement it has not sent yet, so one is not enough. */
+    private void cancelUntil(Statement statement, BooleanSupplier active) {
+        while (active.getAsBoolean()) {
+            cancel(statement);
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     private void steppedIn(String action) {

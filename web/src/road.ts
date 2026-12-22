@@ -6,19 +6,21 @@ export type Pick = { kind: 'request'; id: number } | { kind: 'migration' }
 const AXIS = 18
 const CAPTION = 20
 const BAND = 26
-const SLIP = 130
+const SLIP = 112
 /** A request shorter than this many pixels is still drawn this wide, or most would be invisible. */
 export const tickWidth = (width: number) => (width < 600 ? 1 : 2)
 
-export function layout(width: number, run: Run) {
+/** `until` stretches the time axis, so that runs shown together share one. `compact` is for two roads on one screen. */
+export function layout(width: number, run: Run, until = 0, compact = false) {
   const pool = run.settings?.pool ?? 40
-  const lane = width < 600 || pool > 48 ? 5 : 6
+  const lane = width < 600 ? (compact ? 3 : 4) : compact || pool > 48 ? 5 : 6
+  const slip = compact ? 90 : SLIP
   const reportY = AXIS + CAPTION
   const migrationY = reportY + BAND + CAPTION
   const roadY = migrationY + BAND + CAPTION
   const slipY = roadY + pool * lane + CAPTION
   const seconds = run.settings ? run.settings.reportSeconds + 3 : 8
-  return { width, pool, lane, reportY, migrationY, roadY, slipY, height: slipY + SLIP, end: seconds * 1_000_000 + 200_000 }
+  return { width, pool, lane, reportY, migrationY, roadY, slipY, slip, height: slipY + slip, end: Math.max(seconds * 1_000_000 + 200_000, until) }
 }
 type Layout = ReturnType<typeof layout>
 
@@ -27,16 +29,22 @@ const scale = (l: Layout, now: number) => (t: number) => (t / span(l, now)) * l.
 
 export interface Colours { asphalt: string; paint: string; amber: string; dark: string; ink: string; faint: string }
 
-function tile(ctx: CanvasRenderingContext2D, width: number, height: number, draw: (c: CanvasRenderingContext2D) => void) {
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  draw(canvas.getContext('2d')!)
+const tiles = new Map<string, HTMLCanvasElement>()
+
+function tile(ctx: CanvasRenderingContext2D, key: string, width: number, height: number, draw: (c: CanvasRenderingContext2D) => void) {
+  let canvas = tiles.get(key)
+  if (!canvas) {
+    canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    draw(canvas.getContext('2d')!)
+    tiles.set(key, canvas)
+  }
   return ctx.createPattern(canvas, 'repeat')!
 }
 
 const stripes = (ctx: CanvasRenderingContext2D, size: number, back: string, front: string) =>
-  tile(ctx, size, size, (c) => {
+  tile(ctx, `${size}${back}${front}`, size, size, (c) => {
     c.fillStyle = back
     c.fillRect(0, 0, size, size)
     c.strokeStyle = front
@@ -49,7 +57,8 @@ const stripes = (ctx: CanvasRenderingContext2D, size: number, back: string, fron
     }
   })
 
-export function draw(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: number, chosen: Pick | undefined, c: Colours) {
+/** `over` says the clock has reached the end of the run; `most` is the longest queue among the runs shown together. */
+export function draw(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: number, over: boolean, most: number, chosen: Pick | undefined, c: Colours) {
   const x = scale(l, now)
   const hatch = stripes(ctx, 5, c.amber, c.dark)
   const barrier = stripes(ctx, 10, c.amber, c.dark)
@@ -60,9 +69,12 @@ export function draw(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: nu
   caption(ctx, c, 'The report', l.reportY)
   caption(ctx, c, 'The migration', l.migrationY)
   caption(ctx, c, `The road: ${l.pool} connections, one lane each`, l.roadY)
-  caption(ctx, c, 'Slip road: waiting for a free connection', l.slipY)
+  const worstSoFar = worst(run, now)
+  const queued = !worstSoFar ? 'nobody has had to'
+    : over ? `${number(worstSoFar)} at the worst moment` : `most so far ${number(worstSoFar)}`
+  caption(ctx, c, `Waiting for a connection: ${queued}${worstSoFar ? '' : ' wait'}`, l.slipY)
   ctx.fillStyle = c.asphalt
-  for (const [y, h] of [[l.reportY, BAND], [l.migrationY, BAND], [l.roadY, l.pool * l.lane], [l.slipY, SLIP]]) ctx.fillRect(0, y, l.width, h)
+  for (const [y, h] of [[l.reportY, BAND], [l.migrationY, BAND], [l.roadY, l.pool * l.lane], [l.slipY, l.slip]]) ctx.fillRect(0, y, l.width, h)
 
   ctx.strokeStyle = c.paint
   ctx.globalAlpha = 0.16
@@ -76,32 +88,36 @@ export function draw(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: nu
   ctx.setLineDash([])
   ctx.globalAlpha = 1
 
+  const nowLine = (bands: number[][]) => {
+    if (over) return
+    ctx.fillStyle = c.paint
+    for (const [y, h] of bands) ctx.fillRect(x(now) - 1, y, 1.5, h)
+  }
+  nowLine([[l.reportY, BAND], [l.migrationY, BAND]])
   lorry(ctx, l, run, now, c)
   migrations(ctx, l, run, now, c, barrier)
 
   for (const r of run.requests) if (r && r.start !== undefined && r.start <= now) vehicle(ctx, l, r, now, c, hatch)
-  queue(ctx, l, run, now, c)
+  queue(ctx, l, run, now, most, c)
 
   // the barrier across the road: half way while the migration waits, right across once it has the table
   const gate = (at: number, length: number) => {
     // edged in dark and then pale, so it stands out from the striped vehicles behind it
     for (const [edge, colour] of [[3, c.paint], [1.5, c.dark]] as const) {
       ctx.fillStyle = colour
-      ctx.fillRect(at - 4 - edge, l.roadY - 4 - edge, 8 + 2 * edge, length + 2 * edge)
+      ctx.fillRect(at - 4 - edge, l.roadY, 8 + 2 * edge, length)
     }
     ctx.fillStyle = barrier
-    ctx.fillRect(at - 4, l.roadY - 4, 8, length)
+    ctx.fillRect(at - 4, l.roadY, 8, length)
   }
   for (const m of run.migration) {
     if (m.start > now) continue
-    if (m.blockedFrom !== undefined) gate(x(m.start), (l.pool * l.lane) / 2 + 4)
-    if (m.outcome === 'COMPLETED' && m.end! <= now) gate(x(m.blockedTo ?? m.start), l.pool * l.lane + 8)
+    if (m.blockedFrom! <= now) gate(x(m.start), (l.pool * l.lane) / 2)
+    if (m.outcome === 'COMPLETED' && m.end! <= now) gate(x(m.blockedTo ?? m.start), l.pool * l.lane)
   }
 
-  if (run.phase === 'running') {
-    ctx.fillStyle = c.paint
-    ctx.fillRect(x(now) - 1, l.reportY, 1.5, l.height - l.reportY)
-  }
+  // only across the bands, never through the words between them
+  nowLine([[l.roadY, l.pool * l.lane], [l.slipY, l.slip]])
   if (chosen?.kind === 'request') mark(ctx, l, run.requests[chosen.id - 1], now, c)
   if (chosen?.kind === 'migration') {
     ctx.strokeStyle = c.paint
@@ -131,12 +147,12 @@ function caption(ctx: CanvasRenderingContext2D, c: Colours, text: string, bandY:
 }
 
 /** A label inside a bar if it fits, after it if not, before it if there is no room after. */
-function label(ctx: CanvasRenderingContext2D, l: Layout, text: string, x0: number, x1: number, y: number, inside: string, outside: string) {
+function label(ctx: CanvasRenderingContext2D, l: Layout, text: string, x0: number, x1: number, y: number, inside: string, outside: string, road: string) {
   ctx.font = '700 12px Overpass, sans-serif'
   const width = ctx.measureText(text).width + 12
   const [at, colour] = x1 - x0 >= width ? [x0 + 6, inside] : x1 + width <= l.width ? [x1 + 6, outside] : [x0 - width, outside]
-  if (x1 - x0 >= width) {
-    ctx.fillStyle = inside === outside ? 'transparent' : outside
+  if (x1 - x0 < width || inside !== outside) {
+    ctx.fillStyle = x1 - x0 < width ? road : outside
     ctx.fillRect(at - 3, y - 8, width - 6, 16)
   }
   ctx.fillStyle = colour
@@ -149,7 +165,7 @@ function ghost(ctx: CanvasRenderingContext2D, l: Layout, c: Colours, x0: number,
   ctx.setLineDash([4, 4])
   ctx.strokeRect(x0, y + 5, x1 - x0, BAND - 10)
   ctx.setLineDash([])
-  label(ctx, l, text, x0, x1, y + BAND / 2, c.paint, c.paint)
+  label(ctx, l, text, x0, x1, y + BAND / 2, c.paint, c.paint, c.asphalt)
   ctx.globalAlpha = 1
 }
 
@@ -160,7 +176,7 @@ function lorry(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: number, 
   if (!report || report.start > now) {
     if (run.settings?.variant !== 'MIGRATION_ONLY' && run.phase !== 'ended') {
       ghost(ctx, l, c, x(run.reportAtMs * 1000), x(run.reportAtMs * 1000 + (run.settings?.reportSeconds ?? 5) * 1e6), y, 'due here')
-    } else label(ctx, l, 'none in this run', 0, 0, y + BAND / 2, c.paint, c.paint)
+    } else label(ctx, l, 'none in this run', 0, 0, y + BAND / 2, c.paint, c.paint, c.asphalt)
     return
   }
   const x0 = x(report.start)
@@ -169,8 +185,9 @@ function lorry(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: number, 
   ctx.fillStyle = c.paint
   ctx.fillRect(x0, y + 4, x1 - x0 - cab - 2, BAND - 8)
   ctx.fillRect(x1 - cab, y + 7, cab, BAND - 14)
-  const state = report.outcome === 'CANCELLED' ? 'cancelled after' : report.outcome ? 'finished in' : 'holding the table for'
-  label(ctx, l, `report ${state} ${duration((report.end ?? now) - report.start)}`, x0, x1, y + BAND / 2, c.dark, c.paint)
+  const ended = report.end !== undefined && report.end <= now
+  const state = !ended ? 'holding the table for' : report.outcome === 'CANCELLED' ? 'cancelled after' : 'finished in'
+  label(ctx, l, `report ${state} ${duration(Math.min(report.end ?? now, now) - report.start)}`, x0, x1, y + BAND / 2, c.dark, c.paint, c.asphalt)
 }
 
 function migrations(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: number, c: Colours, barrier: CanvasPattern) {
@@ -179,16 +196,17 @@ function migrations(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: num
   if (!run.migration.length) {
     if (run.settings?.variant !== 'REPORT_ONLY' && run.phase !== 'ended') {
       ghost(ctx, l, c, x(run.migrationAtMs * 1000), x(run.migrationAtMs * 1000) + 6, y, 'due here')
-    } else label(ctx, l, 'none in this run', 0, 0, y + BAND / 2, c.paint, c.paint)
+    } else label(ctx, l, 'none in this run', 0, 0, y + BAND / 2, c.paint, c.paint, c.asphalt)
     return
   }
   let last: Attempt | undefined
   for (const m of run.migration) {
     if (m.start > now) break
     last = m
-    const waitedTo = m.blockedFrom === undefined ? m.start : blockedUntil(m, now)
+    const waitedTo = !(m.blockedFrom! <= now) ? m.start : Math.min(blockedUntil(m, now), now)
     ctx.fillStyle = barrier
     ctx.fillRect(x(m.start), y + BAND / 2 - 1, x(waitedTo) - x(m.start), BAND / 2 - 3)
+    if (m.end === undefined || m.end > now) continue
     if (m.outcome === 'COMPLETED') ctx.fillRect(x(m.blockedTo ?? m.start), y + 2, Math.max(4, x(m.end!) - x(m.blockedTo ?? m.start)), BAND - 4)
     if (m.outcome === 'LOCK_TIMEOUT') {
       ctx.fillStyle = c.paint
@@ -196,11 +214,12 @@ function migrations(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: num
     }
   }
   if (!last) return
-  const state = last.outcome === 'COMPLETED' ? 'done' : last.outcome === 'CANCELLED' ? 'cancelled'
-    : last.outcome === 'LOCK_TIMEOUT' ? `gave up, try ${last.attempt}` : last.outcome === 'FAILED' ? 'failed'
-    : last.blockedFrom !== undefined ? `waiting ${duration(now - last.start)} for the table` : 'running'
+  const outcome = last.end !== undefined && last.end <= now ? last.outcome : undefined
+  const state = outcome === 'COMPLETED' ? 'done' : outcome === 'CANCELLED' ? 'cancelled'
+    : outcome === 'LOCK_TIMEOUT' ? `gave up, try ${last.attempt}` : outcome === 'FAILED' ? 'failed'
+    : last.blockedFrom! <= now ? `waiting ${duration(now - last.start)} for the table` : 'running'
   const end = x(Math.min(last.end ?? now, now))
-  label(ctx, l, state, end + 4, end + 4, y + BAND / 2, c.paint, c.paint)
+  label(ctx, l, state, end + 4, end + 4, y + BAND / 2, c.paint, c.paint, c.asphalt)
 }
 
 function vehicle(ctx: CanvasRenderingContext2D, l: Layout, r: Request, now: number, c: Colours, hatch: CanvasPattern) {
@@ -239,29 +258,28 @@ export function depths(run: Run, now: number, width: number, total: number): Int
   return change.subarray(0, width)
 }
 
-function queue(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: number, c: Colours) {
-  const width = Math.floor(l.width)
-  const depth = depths(run, now, width, span(l, now))
-  let peak = 0
-  let at = 0
-  depth.forEach((d, i) => {
-    if (d > peak) [peak, at] = [d, i]
-  })
-  const full = Math.max(l.pool, Math.ceil(peak / 200) * 200)
-  const cars = tile(ctx, 6, 4, (t) => {
+/** The longest queue there had been by this moment, exactly, however narrow the picture. */
+export function worst(run: Run, now: number): number {
+  const sent = run.requests.filter((r) => r?.queued && r.due <= now)
+  const left = Float64Array.from(sent, (r) => Math.min(r.start ?? r.end ?? now, now)).sort()
+  let most = 0
+  for (let i = 0, gone = 0; i < sent.length; i++) {
+    while (left[gone] <= sent[i].due) gone++
+    most = Math.max(most, i + 1 - gone)
+  }
+  return most
+}
+
+function queue(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: number, most: number, c: Colours) {
+  const full = Math.max(l.pool, Math.ceil(most / 200) * 200)
+  ctx.fillStyle = tile(ctx, `cars${c.paint}`, 6, 4, (t) => {
     t.fillStyle = c.paint
     t.fillRect(0, 1, 5, 3)
   })
-  ctx.fillStyle = cars
-  depth.forEach((d, i) => {
-    const h = Math.round((d / full) * (SLIP - 22))
-    if (h) ctx.fillRect(i, l.slipY + SLIP - h, 1, h)
+  depths(run, now, Math.floor(l.width), span(l, now)).forEach((d, i) => {
+    const h = Math.round((d / full) * (l.slip - 8))
+    if (h) ctx.fillRect(i, l.slipY + l.slip - h, 1, h)
   })
-  ctx.font = '700 13px Overpass, sans-serif'
-  const text = peak ? `${number(peak)} waiting at the worst moment` : 'nobody has had to wait'
-  const room = ctx.measureText(text).width
-  ctx.fillStyle = c.paint
-  ctx.fillText(text, Math.max(6, Math.min(at - room / 2, l.width - room - 6)), peak ? l.slipY + 11 : l.slipY + SLIP / 2)
 }
 
 /** The chosen request: its wait for a connection on the slip road, and a box round it on its lane. */
@@ -270,7 +288,7 @@ function mark(ctx: CanvasRenderingContext2D, l: Layout, r: Request | undefined, 
   const x = scale(l, now)
   const onRoad = r.start !== undefined && r.start <= now
   const left = Math.min(r.start ?? r.end ?? now, now)
-  const slip = l.slipY + SLIP - 10
+  const slip = l.slipY + l.slip - 10
   const lane = onRoad ? l.roadY + r.lane! * l.lane + l.lane / 2 : 0
   ctx.strokeStyle = c.amber
   if (r.queued) {
@@ -286,9 +304,12 @@ function mark(ctx: CanvasRenderingContext2D, l: Layout, r: Request | undefined, 
       ctx.stroke()
     }
     if (onRoad) {
+      // joins the two, stopping short of the caption between the bands
       ctx.lineWidth = 1
       ctx.beginPath()
       ctx.moveTo(x(left), slip)
+      ctx.lineTo(x(left), l.slipY)
+      ctx.moveTo(x(left), l.roadY + l.pool * l.lane)
       ctx.lineTo(x(left), lane)
       ctx.stroke()
     }

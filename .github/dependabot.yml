@@ -27,6 +27,8 @@ updates:
         update-types: [minor, patch]
     # Major versions are upgraded by hand: the images have to match the Java and Node versions the build uses.
     ignore:
+      # Its tag also names the Java version, which Dependabot raises as if it were a minor update.
+      - dependency-name: "maven"
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
