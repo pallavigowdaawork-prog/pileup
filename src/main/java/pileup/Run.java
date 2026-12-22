@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +26,7 @@ public final class Run {
     private static final String QUERY_CANCELED = "57014";
     /** This long after the last request was sent, anything still waiting is given up on. */
     private static final int OVERRUN_SECONDS = 60;
+    private static final int ABORT_AFTER_SECONDS = 3;
 
     private final Database database;
     private final Settings settings;
@@ -38,6 +40,10 @@ public final class Run {
     private final Set<Statement> inFlight = new HashSet<>();
     private Statement report;
     private Statement migration;
+    private final List<Connection> connections = new ArrayList<>();
+    /** Set when a stopped run gave up waiting for Postgres and cut its connections. */
+    private volatile boolean aborted;
+    private final CountDownLatch finished = new CountDownLatch(1);
     private volatile boolean reportActive;
     private volatile boolean migrationActive;
     private volatile String failure;
@@ -61,13 +67,13 @@ public final class Run {
     public void execute() {
         try {
             if (!database.hasTemplate()) {
-                preparing("Building the practice table of " + Database.ROWS + " rows (first run only)");
+                log.add(t -> new Event.Preparing(t, "Building the practice table of " + Database.ROWS + " rows (first run only)"));
                 database.buildTemplate();
             }
-            preparing("Restoring the practice database");
+            log.add(t -> new Event.Preparing(t, "Restoring the practice database"));
             database.restore(settings.scenario().setup);
-            preparing("Opening " + settings.pool() + " connections");
-            drive();
+            log.add(t -> new Event.Preparing(t, "Opening " + settings.pool() + " connections"));
+            if (!isStopped()) drive();
             Status status = failure != null ? Status.FAILED : isStopped() ? Status.STOPPED : Status.DONE;
             log.add(t -> new Event.RunEnded(t, status, failure));
         } catch (SQLException | RuntimeException e) {
@@ -75,6 +81,8 @@ public final class Run {
         } catch (InterruptedException e) {
             log.add(t -> new Event.RunEnded(t, Status.STOPPED, "interrupted"));
             Thread.currentThread().interrupt();
+        } finally {
+            finished.countDown();
         }
     }
 
@@ -88,6 +96,8 @@ public final class Run {
             synchronized (this) {
                 report = reportConnection.createStatement();
                 migration = migrationConnection.createStatement();
+                pool.lanes.forEach(lane -> connections.add(lane.connection));
+                connections.addAll(List.of(reportConnection, migrationConnection, samplerConnection));
             }
             var requests = Traffic.plan(settings.seed(), settings.rate(), settings.trafficSeconds());
             var trafficOver = new CountDownLatch(1);
@@ -146,7 +156,7 @@ public final class Run {
                 }
             }
         } catch (SQLException e) {
-            if (isStopped() && QUERY_CANCELED.equals(e.getSQLState())) outcome = Outcome.CANCELLED;
+            if (aborted || isStopped() && QUERY_CANCELED.equals(e.getSQLState())) outcome = Outcome.CANCELLED;
             else error = e.getMessage();
         } catch (RuntimeException e) {
             error = e.toString();
@@ -185,7 +195,7 @@ public final class Run {
     }
 
     private void runReport() {
-        if (!settings.runsReport() || waitUntil(Settings.REPORT_AT_MS * 1000L, stopped)) return;
+        if (settings.variant() == Settings.Variant.MIGRATION_ONLY || waitUntil(Settings.REPORT_AT_MS * 1000L, stopped)) return;
         synchronized (this) {
             if (isStopped()) return;
             log.add(t -> new Event.JobStarted(t, Job.REPORT, 1));
@@ -196,7 +206,7 @@ public final class Run {
         try {
             report.execute(REPORT_SQL.formatted(settings.reportSeconds()));
         } catch (SQLException e) {
-            outcome = QUERY_CANCELED.equals(e.getSQLState()) ? Outcome.CANCELLED : Outcome.FAILED;
+            outcome = aborted || QUERY_CANCELED.equals(e.getSQLState()) ? Outcome.CANCELLED : Outcome.FAILED;
             error = e.getMessage();
         }
         reportActive = false;
@@ -204,7 +214,7 @@ public final class Run {
     }
 
     private void runMigration() {
-        if (!settings.runsMigration() || waitUntil(Settings.MIGRATION_AT_MS * 1000L, migrationCancelled)) return;
+        if (settings.variant() == Settings.Variant.REPORT_ONLY || waitUntil(Settings.MIGRATION_AT_MS * 1000L, migrationCancelled)) return;
         boolean retrying = settings.retrying();
         int attempts = retrying ? settings.retries() + 1 : 1;
         migrationActive = true;
@@ -225,7 +235,7 @@ public final class Run {
                 } catch (SQLException e) {
                     boolean timedOut = LOCK_NOT_AVAILABLE.equals(e.getSQLState());
                     Outcome outcome = timedOut ? Outcome.LOCK_TIMEOUT
-                            : QUERY_CANCELED.equals(e.getSQLState()) ? Outcome.CANCELLED : Outcome.FAILED;
+                            : aborted || QUERY_CANCELED.equals(e.getSQLState()) ? Outcome.CANCELLED : Outcome.FAILED;
                     ended(Job.MIGRATION, attempt, outcome, e.getMessage());
                     if (!timedOut) return;
                 }
@@ -250,7 +260,7 @@ public final class Run {
                 waitUntil(next, over);
             }
         } catch (SQLException e) {
-            failure = "The lock sampler failed: " + e.getMessage();
+            if (!aborted) failure = "The lock sampler failed: " + e.getMessage();
         }
     }
 
@@ -309,6 +319,7 @@ public final class Run {
             migrationCancelled.countDown();
             requests = List.copyOf(inFlight);
         }
+        Thread.ofVirtual().start(this::abortIfStuck);
         synchronized (queued) {
             queued.forEach(Thread::interrupt);
         }
@@ -316,6 +327,21 @@ public final class Run {
         cancelUntil(migration, () -> migrationActive);
         cancelUntil(report, () -> reportActive);
         requests.forEach(this::cancel);
+    }
+
+    /** A frozen server answers neither a statement nor its cancel, so the only way out is to hang up. */
+    private void abortIfStuck() {
+        if (waitUntil(log.now() + ABORT_AFTER_SECONDS * 1_000_000L, finished)) return;
+        aborted = true;
+        synchronized (this) {
+            for (Connection connection : connections) {
+                try {
+                    connection.abort(Runnable::run);
+                } catch (SQLException e) {
+                    failure = "Could not hang up: " + e.getMessage();
+                }
+            }
+        }
     }
 
     /** The driver ignores a cancel for a statement it has not sent yet, so one is not enough. */
@@ -335,15 +361,11 @@ public final class Run {
         log.add(t -> new Event.SteppedIn(t, action));
     }
 
-    private void preparing(String step) {
-        log.add(t -> new Event.Preparing(t, step));
-    }
-
     private void cancel(Statement statement) {
         try {
             statement.cancel();
         } catch (SQLException e) {
-            failure = "Cancel failed: " + e.getMessage();
+            if (!aborted) failure = "Cancel failed: " + e.getMessage();
         }
     }
 }

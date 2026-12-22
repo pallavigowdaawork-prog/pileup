@@ -3,7 +3,6 @@ package pileup;
 import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,25 +42,13 @@ class Api {
 
     record Batch(long run, int from, List<Event> events) {}
 
-    /** A finished run, enough to choose it by and to count it among runs with the same settings. */
-    record Summary(long run, Settings settings, Event.Status status, boolean steppedIn, int sent, int slow) {
+    /** A finished run, enough to choose it by and to group it with others run the same way. */
+    record Summary(long run, Settings settings, Event.Status status, boolean steppedIn) {
+        /** Of a finished run's log, which starts with its settings. */
         static Summary of(long run, List<Event> log) {
-            var due = new HashMap<Integer, Long>();
-            Settings settings = null;
-            Event.Status status = null;
-            boolean steppedIn = false;
-            int slow = 0;
-            for (Event event : log) {
-                switch (event) {
-                    case Event.RunStarted e -> settings = e.settings();
-                    case Event.Due e -> due.put(e.id(), e.t());
-                    case Event.Finished e -> slow += e.t() - due.get(e.id()) > 500_000 ? 1 : 0;
-                    case Event.SteppedIn e -> steppedIn = true;
-                    case Event.RunEnded e -> status = e.status();
-                    default -> { }
-                }
-            }
-            return new Summary(run, settings, status, steppedIn, due.size(), slow);
+            return new Summary(run, ((Event.RunStarted) log.getFirst()).settings(),
+                    log.getLast() instanceof Event.RunEnded ended ? ended.status() : null,
+                    log.stream().anyMatch(event -> event instanceof Event.SteppedIn));
         }
     }
 
@@ -117,22 +104,17 @@ class Api {
             run = this.run;
             running = running();
         }
-        boolean done = running && switch (cancel.target()) {
+        boolean done = running && switch (cancel.target() == null ? "" : cancel.target()) {
             case "report" -> run.cancelReport();
             case "migration" -> run.cancelMigration();
             case "run" -> {
-                run.stop();
+                // answered at once: stopping talks to Postgres, which may not be listening
+                Thread.ofVirtual().start(run::stop);
                 yield true;
             }
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown target");
         };
         if (!done) throw new ResponseStatusException(HttpStatus.CONFLICT, "That is not running any more");
-    }
-
-    @GetMapping("/runs/current/log")
-    synchronized List<Event> log() {
-        if (run == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "No run yet");
-        return run.log().from(0);
     }
 
     @GetMapping("/runs")
@@ -165,6 +147,10 @@ class Api {
         int sent = 0;
         int quiet = 0;
         try {
+            synchronized (this) {
+                // tells a page still following a run from before a restart that it is gone
+                if (run == null) emitter.send(new Batch(0, 0, List.of()), MediaType.APPLICATION_JSON);
+            }
             while (true) {
                 Run current;
                 synchronized (this) {

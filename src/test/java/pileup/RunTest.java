@@ -1,6 +1,7 @@
 package pileup;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -8,6 +9,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.Map;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -60,6 +62,14 @@ class RunTest {
         assertTrue(samples.stream().anyMatch(s -> s.blocked().entrySet().stream()
                 .anyMatch(e -> e.getKey().startsWith("r") && e.getValue().contains("migration"))),
                 "requests wait behind the migration");
+        var sent = of(log, Event.Due.class);
+        var planned = Traffic.plan(7, 200, 5);
+        assertEquals(planned.stream().map(Traffic.Request::due).toList(), sent.stream().map(Event.Due::t).toList(),
+                "a request is due when the seed said, however late it left");
+        assertEquals(planned.stream().map(Traffic.Request::row).toList(), sent.stream().map(Event.Due::row).toList());
+        assertTrue(sent.stream().allMatch(d -> d.sent() >= d.t()));
+        var gaps = samples.stream().mapToLong(Event.Sample::t).toArray();
+        assertTrue(gaps.length > 40 && (gaps[gaps.length - 1] - gaps[0]) / (gaps.length - 1) < 100_000, "locks are read often");
         assertEveryRequestEndedOnce(log);
     }
 
@@ -71,6 +81,8 @@ class RunTest {
         assertEquals(Outcome.LOCK_TIMEOUT, attempts.getFirst().outcome());
         assertEquals(Outcome.COMPLETED, attempts.getLast().outcome());
         assertEquals(0, slow(log));
+        var tries = of(log, Event.JobStarted.class).stream().filter(e -> e.job() == Job.MIGRATION).toList();
+        assertTrue(tries.get(1).t() - attempts.getFirst().t() > 900_000, "a second passes before the next try");
     }
 
     @Test
@@ -222,8 +234,14 @@ class RunTest {
 
         var kept = api.runs().getFirst();
         assertEquals(first, kept.run());
-        assertEquals(slow(api.log(first)), kept.slow());
-        assertEquals(of(api.log(first), Event.Due.class).size(), kept.sent());
+        assertEquals(Status.DONE, kept.status());
+        assertEquals(false, kept.steppedIn());
+        api.start(start);
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> api.cancel(new Api.Cancel(null)))
+                .getStatusCode().value());
+        api.cancel(new Api.Cancel("run"));
+        while (api.runs().size() < 2) Thread.sleep(100);
+        assertEquals(true, api.runs().getLast().steppedIn());
         assertThrows(ResponseStatusException.class, () -> api.log(1L));
     }
 
@@ -242,8 +260,92 @@ class RunTest {
     }
 
     @Test
+    void theCheckIsAddedWithoutScanningTheTable() {
+        // without this the constraint is checked while the whole table is locked, which is the thing to avoid
+        assertTrue(Scenario.NOT_NULL.safer.contains("check (customer_id is not null) not valid;"));
+    }
+
+    @Test
+    void thePoolIsFirstComeFirstServed() throws Exception {
+        DATABASE.restore(null);
+        try (var pool = new Pool(DATABASE, 1)) {
+            for (int round = 0; round < 50; round++) {
+                var lane = pool.idle.take();
+                var order = new LinkedBlockingQueue<String>();
+                Runnable takeAndGiveBack = () -> {
+                    try {
+                        var taken = pool.idle.take();
+                        order.add("waiting");
+                        pool.idle.add(taken);
+                    } catch (InterruptedException e) {
+                        throw new IllegalStateException(e);
+                    }
+                };
+                var waiter = Thread.ofPlatform().start(takeAndGiveBack);
+                while (waiter.getState() != Thread.State.WAITING) Thread.onSpinWait();
+                pool.idle.add(lane);
+                var again = pool.idle.take();
+                order.add("late");
+                pool.idle.add(again);
+                waiter.join();
+                assertEquals("waiting", order.take(), "a later asker got in first, round " + round);
+            }
+        }
+    }
+
+    @Test
+    void aRequestIsNamedOnlyIfItKeptItsConnectionAndOutsidersAreNotPassedOffAsOurs() {
+        var jobs = Map.of(1, "migration");
+        var before = Map.of(2, 40, 3, 41, 4, 0);
+        var after = Map.of(2, 40, 3, 42, 4, 0);
+        assertEquals("migration", Sampler.name(1, jobs, before, after));
+        assertEquals("r40", Sampler.name(2, jobs, before, after));
+        assertEquals("other", Sampler.name(3, jobs, before, after));
+        assertEquals("other", Sampler.name(4, jobs, before, after));
+        assertEquals("outside", Sampler.name(5, jobs, before, after));
+    }
+
+    @Test
+    void aSessionFromOutsideTheRunIsRecordedAsOne() throws Exception {
+        var run = new Run(DATABASE, quick(Variant.MIGRATION_ONLY));
+        var thread = Thread.ofPlatform().start(run::execute);
+        await(run, e -> e instanceof Event.TrafficStarted);
+        try (var c = DATABASE.connect(); var s = c.createStatement()) {
+            c.setAutoCommit(false);
+            s.execute("lock table orders in access share mode");
+            await(run, e -> e instanceof Event.Sample x && List.of("outside").equals(x.blocked().get("migration")));
+            c.rollback();
+        }
+        thread.join();
+        assertEveryRequestEndedOnce(run.log().from(0));
+    }
+
+    @Test
+    void stoppingDuringTheRestoreSendsNothing() {
+        var run = new Run(DATABASE, quick(Variant.BOTH));
+        run.stop();
+        run.execute();
+
+        var log = run.log().from(0);
+        assertEquals(Status.STOPPED, of(log, Event.RunEnded.class).getFirst().status());
+        assertTrue(of(log, Event.TrafficStarted.class).isEmpty());
+    }
+
+    @Test
+    void theRehearsalTableIsLeftAloneByAutovacuum() throws SQLException {
+        DATABASE.restore(null);
+        try (var c = DATABASE.connect(); var row = c.createStatement().executeQuery(
+                "select reloptions::text from pg_class where oid = 'orders'::regclass")) {
+            assertTrue(row.next() && row.getString(1).contains("autovacuum_enabled=false"));
+        }
+    }
+
+    @Test
     void theSeedFixesTheTraffic() {
         assertEquals(Traffic.plan(3, 400, 6), Traffic.plan(3, 400, 6));
+        assertNotEquals(Traffic.plan(3, 400, 6), Traffic.plan(4, 400, 6));
+        var writes = Traffic.plan(3, 400, 60).stream().filter(Traffic.Request::write).count();
+        assertTrue(Math.abs(writes / 24_000.0 - 0.2) < 0.02, "one in five writes: " + writes);
         assertTrue(Math.abs(Traffic.plan(3, 400, 60).size() - 24_000) < 700);
     }
 
