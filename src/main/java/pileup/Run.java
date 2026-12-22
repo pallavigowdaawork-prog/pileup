@@ -21,7 +21,6 @@ import pileup.Event.Status;
 public final class Run {
 
     static final String REPORT_SQL = "select count(*), sum(amount_paise), (select pg_sleep(%d)) from orders";
-    static final String MIGRATION_SQL = "alter table orders add column note text";
     private static final String LOCK_NOT_AVAILABLE = "55P03";
     private static final String QUERY_CANCELED = "57014";
     /** This long after the last request was sent, anything still waiting is given up on. */
@@ -47,7 +46,7 @@ public final class Run {
         this.database = database;
         this.settings = settings;
         log.add(t -> new Event.RunStarted(t, number, settings, Settings.MIGRATION_AT_MS, Settings.REPORT_AT_MS,
-                REPORT_SQL.formatted(settings.reportSeconds()), MIGRATION_SQL));
+                REPORT_SQL.formatted(settings.reportSeconds()), settings.migrationSql()));
     }
 
     public EventLog log() {
@@ -66,7 +65,7 @@ public final class Run {
                 database.buildTemplate();
             }
             preparing("Restoring the practice database");
-            database.restore();
+            database.restore(settings.scenario().setup);
             preparing("Opening " + settings.pool() + " connections");
             drive();
             Status status = failure != null ? Status.FAILED : isStopped() ? Status.STOPPED : Status.DONE;
@@ -206,7 +205,7 @@ public final class Run {
 
     private void runMigration() {
         if (!settings.runsMigration() || waitUntil(Settings.MIGRATION_AT_MS * 1000L, migrationCancelled)) return;
-        boolean retrying = settings.variant() == Settings.Variant.BOTH_LOCK_TIMEOUT;
+        boolean retrying = settings.retrying();
         int attempts = retrying ? settings.retries() + 1 : 1;
         migrationActive = true;
         try {
@@ -220,7 +219,7 @@ public final class Run {
                     log.add(t -> new Event.JobStarted(t, Job.MIGRATION, current));
                 }
                 try {
-                    migration.execute(MIGRATION_SQL);
+                    migration.execute(settings.migrationSql());
                     ended(Job.MIGRATION, attempt, Outcome.COMPLETED, null);
                     return;
                 } catch (SQLException e) {

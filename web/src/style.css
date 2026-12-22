@@ -41,8 +41,8 @@ button { font-weight: 700; cursor: pointer; }
 button:disabled { opacity: 0.45; cursor: default; }
 button.go { background: var(--amber); color: #15181a; border-color: #15181a; font-weight: 900; font-size: 19px; padding: 0 28px; }
 /* a fixed place under the scenarios: the first button never moves, whatever is chosen or running */
-.bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 20px; margin-bottom: 4px; }
-.actions { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 8px; width: min(100%, 32em); }
+.bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 20px; margin-bottom: 8px; }
+.actions { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 8px; }
 :focus-visible, fieldset input:focus-visible + span { outline: 3px solid var(--ink); outline-offset: 3px; }
 .refused { font-weight: 700; }
 
@@ -50,11 +50,13 @@ button.go { background: var(--amber); color: #15181a; border-color: #15181a; fon
 canvas { display: block; width: 100%; touch-action: manipulation; }
 
 .trace { flex: 1 1 26em; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 12px; }
-.trace p { flex: 1 1 18em; margin: 0; min-height: 4.2em; font-size: 16px; line-height: 1.35; }
+.trace p { flex: 1 1 18em; margin: 0; min-height: 5em; padding-top: 11px; font-size: 16px; line-height: 1.35; }
 
-.playback { display: flex; align-items: center; gap: 12px; }
+.note { margin: 0 0 8px; font-size: 15px; }
+.playback { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.playback select { max-width: min(100%, 17em); }
 .playback button { width: 6em; }
-.playback input { flex: 1; min-width: 0; height: 44px; accent-color: var(--ink); }
+.playback input { flex: 1; min-width: 8em; height: 44px; accent-color: var(--ink); }
 .playback output { width: 4.5em; text-align: right; font-family: 'Overpass Mono', monospace; }
 
 .roads.two { display: grid; gap: 0 24px; }
@@ -62,6 +64,7 @@ canvas { display: block; width: 100%; touch-action: manipulation; }
   .roads.two { grid-template-columns: 1fr 1fr; grid-template-rows: auto auto; }
   /* headings of different lengths still leave the two roads level */
   .roads.two section { display: grid; grid-row: span 2; grid-template-rows: subgrid; }
+  .playback select { max-width: 23em; }
 }
 .roads section { min-width: 0; }
 

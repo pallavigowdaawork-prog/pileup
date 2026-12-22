@@ -1,10 +1,41 @@
 // The picture of a run, built from its log one event at a time, and the sentences that explain it.
 
-export type Variant = 'REPORT_ONLY' | 'MIGRATION_ONLY' | 'BOTH' | 'BOTH_LOCK_TIMEOUT'
+export type Variant = 'REPORT_ONLY' | 'MIGRATION_ONLY' | 'BOTH' | 'BOTH_SAFER'
+export type Scenario = 'ADD_COLUMN' | 'INDEX' | 'NOT_NULL' | 'COLUMN_TYPE'
+
+/** What differs between the migrations, in words. `holds`: what it means for traffic while the migration has its lock. */
+export const MIGRATIONS: Record<Scenario, {
+  name: string; holds: string; note?: string
+  safer?: { how: string; title: string; plain: string; retries: boolean; waits?: string; leftover?: string }
+}> = {
+  ADD_COLUMN: {
+    name: 'Add a column', holds: 'The migration has the table to itself.',
+    safer: { how: 'with lock_timeout', title: 'With lock_timeout', plain: 'Without lock_timeout', retries: true },
+  },
+  INDEX: {
+    name: 'Create an index', holds: 'The index is being built. Reads carry on; updates wait until it is done.',
+    safer: { how: 'CONCURRENTLY', title: 'CONCURRENTLY', plain: 'Plain create index', retries: false,
+      waits: 'The index is being built without locking anyone out, and has to wait for the report to finish. Traffic carries on.',
+      leftover: 'A concurrent build that does not finish leaves an invalid index behind.' },
+  },
+  NOT_NULL: {
+    name: 'Set NOT NULL', holds: 'The migration has the table to itself.',
+    note: 'The check moves the row scan out from under the lock. Its other steps still need the whole table, so it is lock_timeout that keeps a queue from forming there.',
+    safer: { how: 'through a check', title: 'Through a check, with lock_timeout', plain: 'Plain SET NOT NULL', retries: true,
+      leftover: 'Stopping part way can leave the check constraint behind.' },
+  },
+  COLUMN_TYPE: {
+    name: "Change a column's type", holds: 'The table is being rewritten. Nothing can read or write it until that is done.',
+    note: 'There is no easy fix for this one. The whole table is rewritten under the lock, and lock_timeout only limits the wait for that lock, not the rewrite.',
+  },
+}
+
+/** False for a migration that never makes traffic wait to be let past it. */
+export const closesRoad = (s?: Settings) => !(s?.scenario === 'INDEX' && s.variant === 'BOTH_SAFER')
 export type Outcome = 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'LOCK_TIMEOUT'
 
 export interface Settings {
-  variant: Variant; seed: number; rate: number; pool: number; reportSeconds: number
+  scenario: Scenario; variant: Variant; seed: number; rate: number; pool: number; reportSeconds: number
   lockTimeoutMs: number; retries: number; sampling: boolean
 }
 
@@ -250,6 +281,10 @@ export function outcome(run: Run) {
     held: slowRequests.filter((r) => cause(run, r, run.now)).length,
     cancelledMigration: cancelled,
     gaveUp: last?.outcome === 'LOCK_TIMEOUT' && !cancelled,
+    /** Requests seen waiting behind the migration, slow or not. */
+    touched: run.requests.filter((r) => r && cause(run, r, run.now)).length,
+    /** From the first try to the end of the last. */
+    took: last?.outcome === 'COMPLETED' ? last.end! - run.migration[0].start : undefined,
   }
 }
 
@@ -272,7 +307,11 @@ export function narrate(run: Run, now: number): Story {
 
   const detail = `At this moment ${number(c.stuck)} are stuck in Postgres and ${number(c.waiting)} are waiting for a connection` +
     (slowest > SLOW ? `; the longest has waited ${duration(slowest)}.` : '.')
+  const words = MIGRATIONS[run.settings!.scenario]
+  const quiet = running(migration) && !closesRoad(run.settings)
+  if (quiet && !(migration!.blockedFrom! <= now)) return { tone: 'calm', text: 'The index is being built without locking anyone out. Traffic carries on.', detail }
   if (running(migration) && migration!.blockedFrom! <= now && migration!.behind!.includes('report') && running(report)) {
+    if (!closesRoad(run.settings)) return { tone: 'calm', text: words.safer!.waits!, detail }
     return {
       tone: 'jam',
       text: c.stuck
@@ -282,9 +321,10 @@ export function narrate(run: Run, now: number): Story {
     }
   }
   if (migration?.outcome === 'LOCK_TIMEOUT' && !running(migration)) {
-    const next = migrationOver(run, now) ? 'It will not try again, so the column is not added.' : 'It will try again.'
+    const next = migrationOver(run, now) ? 'It will not try again, so the change is not made.' : 'It will try again.'
     return { tone: 'calm', text: `The migration stopped waiting after ${run.settings!.lockTimeoutMs} ms so that traffic could pass. ${next}`, detail }
   }
+  if (running(migration) && c.stuck && closesRoad(run.settings)) return { tone: 'jam', text: words.holds, detail }
   if (c.waiting > run.settings!.pool) return { tone: 'jam', text: 'The road is open again and the queue is draining.', detail }
   if (running(report) && !migration) return { tone: 'calm', text: 'A report is reading the whole table. Traffic drives past it.', detail }
   if (!running(migration) && migration?.outcome === 'COMPLETED') return { tone: 'calm', text: 'The migration is done. Traffic is flowing.', detail }
@@ -302,22 +342,28 @@ function verdict(run: Run): Story {
   const parts: string[] = []
   let text = sentence(slowLine(o.slow, o.sent))
   if (o.gaveUp) {
-    text = `The migration gave up after ${run.migration.length} ${run.migration.length === 1 ? 'try' : 'tries'}, so the column was not added. ${text}`
+    text = `The migration gave up after ${run.migration.length} ${run.migration.length === 1 ? 'try' : 'tries'}, so the change was not made. ${text}`
   } else if (ran && o.held && !stepped) {
     text = `A migration that ran for under ${ran} made ${number(o.held)} of ${number(o.sent)} requests take more than half a second.`
   } else if (ran && !o.slow && run.migration.length > 1) {
     text = `${text} The migration got in on try ${run.migration.length}.`
   }
   parts.push(`The slowest took ${duration(o.slowestTime)}.`)
-  if (ran) {
+  if (ran && !closesRoad(run.settings)) {
+    parts.push(`The migration took ${duration(last!.end! - first.start)} in all, including its wait for the report.`)
+    if (!o.touched) parts.push('No request was seen waiting behind it.')
+  } else if (ran) {
     if (last!.blockedFrom !== undefined && run.migration.length === 1) {
       parts.push(`The migration waited ${duration(last!.blockedTo! - last!.start)} for the table first.`)
     }
     if (run.migration.length > 1) parts.push(`It got in ${duration(last!.end! - first.start)} after its first try.`)
     if (!(o.held && !stepped)) parts.push(`It ran for under ${ran}.`)
   }
+  if (!o.slow && o.touched) parts.push(`${number(o.touched)} requests waited behind the migration, none for more than half a second.`)
   if (o.held && o.slow > o.held) parts.push(`${number(o.slow - o.held)} more were slow for reasons no lock explains.`)
-  if (o.cancelledMigration) parts.push('The migration was cancelled, so the column was not added.')
+  if (o.cancelledMigration) parts.push('The migration was cancelled, so the change was not made.')
+  const leftover = run.settings!.variant === 'BOTH_SAFER' && MIGRATIONS[run.settings!.scenario].safer!.leftover
+  if (leftover && (o.cancelledMigration || o.gaveUp)) parts.push(leftover)
   if (o.failed) parts.push(`${number(o.failed)} requests failed.`)
   if (o.cancelled) parts.push(`${number(o.cancelled)} requests were cancelled.`)
   if (stepped) parts.push(`You stepped in: you ${run.steppedIn.join(', then ')}.`)
@@ -328,6 +374,7 @@ function verdict(run: Run): Story {
 export function notComparable(a: Run, b: Run): string | undefined {
   if (a.status !== 'DONE' || b.status !== 'DONE') return 'one of them did not run to the end'
   if (a.steppedIn.length || b.steppedIn.length) return 'you stepped in during one of them'
+  if (a.settings!.scenario !== b.settings!.scenario) return 'they ran different migrations'
   const same = a.requests.length === b.requests.length && a.requests.every((r, i) => {
     const other = b.requests[i]
     return r.due === other.due && r.write === other.write && r.row === other.row
@@ -337,9 +384,11 @@ export function notComparable(a: Run, b: Run): string | undefined {
 
 /** What to call a run when it stands beside another. */
 export function title(run: Run, other: Run): string {
-  const variant = run.settings!.variant
-  if (variant === 'BOTH') return other.settings?.variant === 'BOTH_LOCK_TIMEOUT' ? 'Without lock_timeout' : 'Both'
-  return { BOTH_LOCK_TIMEOUT: 'With lock_timeout', REPORT_ONLY: 'Report only', MIGRATION_ONLY: 'Migration only' }[variant]
+  const { variant, scenario } = run.settings!
+  const { name, safer } = MIGRATIONS[scenario]
+  if (other.settings && other.settings.scenario !== scenario) return name
+  if (variant === 'BOTH') return other.settings?.variant === 'BOTH_SAFER' ? safer!.plain : 'Both'
+  return variant === 'BOTH_SAFER' ? safer!.title : variant === 'REPORT_ONLY' ? 'Report only' : 'Migration only'
 }
 
 /** Two finished runs of the same traffic, one sentence each. */
@@ -352,7 +401,8 @@ export function compare(before: Run, after: Run): Story {
   return {
     tone: a.gaveUp || b.gaveUp ? 'jam' : 'over',
     text: `${line(before, a, after)} ${line(after, b, before)}`,
-    detail: `The same ${number(a.sent)} requests, one run after the other. Slowest: ${duration(a.slowestTime)} and ${duration(b.slowestTime)}.`,
+    detail: `The same ${number(a.sent)} requests, one run after the other. Slowest: ${duration(a.slowestTime)} and ${duration(b.slowestTime)}.` +
+      (a.took && b.took ? ` The migration, start to finish: ${duration(a.took)} and ${duration(b.took)}.` : ''),
   }
 }
 
@@ -394,7 +444,7 @@ export function explainMigration(run: Run, now: number): string {
   const tries = run.migration.length > 1 ? ` This was try ${last.attempt}.` : ''
   if (last.end === undefined || last.end > now) {
     return !(last.blockedFrom! <= now) ? `The migration is running.${tries}`
-      : `The migration has waited ${duration(now - last.start)} for ${behindPhrase(last.behind!, true)}.${tries}`
+      : `The migration has waited ${duration(now - (closesRoad(run.settings) ? last.start : last.blockedFrom!))} for ${behindPhrase(last.behind!, true)}.${tries}`
   }
   const waited = last.blockedFrom === undefined ? 'It was never seen waiting.'
     : `It waited behind ${behindPhrase(last.behind!, false)}.`

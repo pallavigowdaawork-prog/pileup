@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { depths, worst } from './road.ts'
-import { apply, BEHIND, cause, chain, compare, counts, emptyRun, explain, fold, migrationOver, narrate, replay, type Event, type Run } from './model.ts'
+import { depths, layout, pick, worst } from './road.ts'
+import { apply, BEHIND, blockedUntil, cause, chain, compare, counts, emptyRun, explain, fold, migrationOver, narrate, replay, type Event, type Run } from './model.ts'
 
-const settings = { variant: 'BOTH', seed: 1, rate: 400, pool: 2, reportSeconds: 3, lockTimeoutMs: 100, retries: 6, sampling: true } as const
+const settings = { scenario: 'ADD_COLUMN', variant: 'BOTH', seed: 1, rate: 400, pool: 2, reportSeconds: 3, lockTimeoutMs: 100, retries: 6, sampling: true } as const
 const blocked = { migration: ['report'], r1: ['migration'], r2: ['migration'] }
 
 /** Two connections: both stuck behind the migration, a third request queueing for either. */
@@ -103,7 +103,7 @@ test('the verdict counts every ending and leads with the slow requests, not an a
 
 /** A first try that gives up, and a second that gets the table, with requests either side of each. */
 const retried: Event[] = [
-  { ...log[0], settings: { ...settings, variant: 'BOTH_LOCK_TIMEOUT' } } as Event, log[1],
+  { ...log[0], settings: { ...settings, variant: 'BOTH_SAFER' } } as Event, log[1],
   { type: 'JobStarted', t: 1_000_000, job: 'REPORT', attempt: 1 },
   { type: 'Due', t: 1_200_000, id: 1, write: false, row: 1, sent: 1_200_000 },
   { type: 'Started', t: 1_200_100, id: 1, lane: 0 },
@@ -173,7 +173,7 @@ test('only what the migration held up is laid at its door', () => {
 
 test('a migration that gave up says so in the headline', () => {
   const run = fold([
-    { ...log[0], settings: { ...settings, variant: 'BOTH_LOCK_TIMEOUT', retries: 0 } } as Event, log[1],
+    { ...log[0], settings: { ...settings, variant: 'BOTH_SAFER', retries: 0 } } as Event, log[1],
     { type: 'Due', t: 100_000, id: 1, write: false, row: 5, sent: 100_000 },
     { type: 'Started', t: 100_100, id: 1, lane: 0 },
     { type: 'Finished', t: 101_000, id: 1, outcome: 'COMPLETED', error: null },
@@ -181,7 +181,9 @@ test('a migration that gave up says so in the headline', () => {
     { type: 'JobEnded', t: 1_600_000, job: 'MIGRATION', attempt: 1, outcome: 'LOCK_TIMEOUT', error: 'lock timeout' },
     { type: 'RunEnded', t: 2_000_000, status: 'DONE', message: null },
   ])
-  assert.match(narrate(run, run.now).text, /^The migration gave up after 1 try, so the column was not added\./)
+  assert.match(narrate(run, run.now).text, /^The migration gave up after 1 try, so the change was not made\./)
+  // a migration that never finished has no duration to set beside another
+  assert.doesNotMatch(compare(run, run).detail!, /start to finish/)
 })
 
 test('two runs are compared only if they were sent the same traffic and nobody stepped in', () => {
@@ -191,4 +193,46 @@ test('two runs are compared only if they were sent the same traffic and nobody s
   assert.match(compare(before, other).text, /not sent the same traffic/)
   const touched = fold([...log.slice(0, -1), { type: 'SteppedIn', t: 4_009_000, action: 'cancelled the report' }, log.at(-1)!])
   assert.match(compare(before, touched).text, /you stepped in/)
+})
+
+// The risky parts of the drawing: which request a pointer picks, and where a wait starts and ends.
+
+test('a wait is drawn to the end only if it was still seen within a sample of the end', () => {
+  const span = { start: 0, end: 1_000_000, blockedFrom: 100_000 }
+  assert.equal(blockedUntil({ ...span, blockedTo: 920_000 }, 2_000_000), 1_000_000)
+  assert.equal(blockedUntil({ ...span, blockedTo: 919_999 }, 2_000_000), 919_999)
+  // still going: it runs to the moment drawn while the samples keep seeing it, and stops where they stopped
+  assert.equal(blockedUntil({ blockedFrom: 100_000, blockedTo: 450_000 }, 500_000), 500_000)
+  assert.equal(blockedUntil({ blockedFrom: 100_000, blockedTo: 200_000 }, 500_000), 200_000)
+})
+
+test('a wait starts at the first sample that saw it', () => {
+  const run = fold(log)
+  assert.equal(run.requests[0].blockedFrom, 2_000_000)
+  assert.equal(run.requests[0].blockedTo, 3_990_000)
+  assert.equal(run.requests[2].blockedFrom, undefined)
+})
+
+test('the pointer picks the request under it, on its lane, the slip road or the migration', () => {
+  const run = fold(log)
+  const l = layout(1000, run)
+  const x = (t: number) => (t / l.end) * l.width
+  const lane = (n: number) => l.roadY + n * l.lane + l.lane / 2
+  assert.deepEqual(pick(l, run, run.now, x(3_000_000), lane(0)), { kind: 'request', id: 1 })
+  assert.deepEqual(pick(l, run, run.now, x(3_000_000), lane(1)), { kind: 'request', id: 2 })
+  // request 3 took over lane 0: here both are within reach, and the one that took longer wins
+  assert.deepEqual(pick(l, run, run.now, x(4_008_000) + 3, lane(0)), { kind: 'request', id: 1 })
+  assert.deepEqual(pick(l, run, run.now, x(3_000_000), l.slipY + 10), { kind: 'request', id: 3 })
+  assert.deepEqual(pick(l, run, run.now, 5, l.migrationY + 5), { kind: 'migration' })
+  assert.equal(pick(l, run, run.now, x(500_000), lane(0)), undefined)
+  // at an earlier moment, what had not started cannot be picked
+  assert.equal(pick(l, fold(log), 1_505_000, x(3_000_000), lane(0)), undefined)
+})
+
+test('a concurrent build is not said to hold the road up', () => {
+  const quiet: Event[] = [
+    { ...log[0], settings: { ...settings, scenario: 'INDEX', variant: 'BOTH_SAFER' } } as Event, log[1], log[2], log[3],
+    { type: 'Sample', t: 1_600_000, took: 900, blocked: { migration: ['report'] } },
+  ]
+  assert.match(narrate(fold(quiet), 1_600_000).text, /without locking anyone out/)
 })

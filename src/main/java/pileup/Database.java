@@ -63,10 +63,18 @@ public final class Database {
         admin("alter database " + building + " rename to " + name + "_template");
     }
 
-    /** Throws away whatever the last run left, including its open sessions and their locks. */
-    public void restore() throws SQLException {
+    /**
+     * Throws away whatever the last run left, including its open sessions and their locks, then runs what this
+     * run needs done to the fresh copy first, if anything.
+     */
+    public void restore(String setup) throws SQLException {
         admin("drop database if exists " + name + " with (force)",
                 "create database " + name + " template " + name + "_template");
+        if (setup != null) {
+            try (var c = connect(); Statement s = c.createStatement()) {
+                s.execute(setup);
+            }
+        }
     }
 
     private void admin(String... statements) throws SQLException {
