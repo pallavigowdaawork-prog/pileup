@@ -25,11 +25,12 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 @RequestMapping("/api")
 class Api {
 
-    record Start(Settings.Variant variant, Long seed, Integer rate, Integer pool, Integer reportSeconds,
+    record Start(Scenario scenario, Settings.Variant variant, Long seed, Integer rate, Integer pool, Integer reportSeconds,
                  Integer lockTimeoutMs, Integer retries, Boolean sampling) {
         Settings settings() {
-            Settings d = Settings.of(variant);
-            return new Settings(variant, seed == null ? d.seed() : seed, rate == null ? d.rate() : rate,
+            Scenario chosen = scenario == null ? Scenario.ADD_COLUMN : scenario;
+            Settings d = Settings.of(chosen, Settings.Variant.BOTH);
+            return new Settings(chosen, variant, seed == null ? d.seed() : seed, rate == null ? d.rate() : rate,
                     pool == null ? d.pool() : pool, reportSeconds == null ? d.reportSeconds() : reportSeconds,
                     lockTimeoutMs == null ? d.lockTimeoutMs() : lockTimeoutMs,
                     retries == null ? d.retries() : retries, sampling == null ? d.sampling() : sampling);

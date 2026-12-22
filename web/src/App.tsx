@@ -1,90 +1,24 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 import {
-  apply, BEHIND, compare, counts, duration, emptyRun, explain, explainMigration, fold, latency, migrationOver,
-  narrate, number, outcome, replay, SLOW, title, type Event, type Run, type Settings, type Story, type Variant,
+  compare, counts, duration, explain, explainMigration, latency, migrationOver,
+  MIGRATIONS, narrate, number, outcome, SLOW, title, type Run, type Scenario, type Settings, type Story, type Variant,
 } from './model.ts'
 import { draw, layout, pick, tickWidth, worst, type Colours, type Pick } from './road.ts'
+import { readUrl, remember, url, type Changes } from './address.ts'
+import { call, follow, frame, isRunning, liveSource, playback as player, STEP, useRecorded, type Moment, type Source } from './runs.ts'
 
-const SCENARIOS: [Variant, string][] = [
-  ['REPORT_ONLY', 'Report only'],
-  ['MIGRATION_ONLY', 'Migration only'],
-  ['BOTH', 'Both'],
-  ['BOTH_LOCK_TIMEOUT', 'Both, with lock_timeout'],
-]
-const STEP = 10_000
-const named = (v: Variant) => SCENARIOS.find(([value]) => value === v)![1].toLowerCase()
+const SENDS: [Variant, string][] = [['REPORT_ONLY', 'Report only'], ['MIGRATION_ONLY', 'Migration only'], ['BOTH', 'Both']]
+const sendName = (v: Variant, s: Scenario) =>
+  v === 'BOTH_SAFER' ? `both, ${MIGRATIONS[s].safer!.how}` : SENDS.find(([value]) => value === v)![1].toLowerCase()
 
-/** A run as something that can be drawn at any moment, from its events alone. */
-interface Source { final: Run; at: (t: number) => Run }
-
-function source(events: Event[]): Source {
-  return { final: fold(events), at: replay(events) }
-}
-
-/** The run being watched. It lives outside React: thousands of events a second would be too many renders. */
-function newLive() {
-  const events: Event[] = []
-  return { run: emptyRun(), events, at: replay(events), received: 0, shown: 0 }
-}
-let live = newLive()
-/** The playback clock. `t` is where it rests; unset means the end. */
-const head = { t: undefined as number | undefined, playing: false, since: 0 }
-
-function liveTime() {
-  const { run, received } = live
-  // a late batch must not turn the clock back
-  live.shown = Math.max(live.shown, Math.min(run.now, run.now - BEHIND + (performance.now() - received) * 1000))
-  return live.shown
-}
-
-const url = () => new URLSearchParams(location.search)
-
-/** Back undoes a choice of scenario or the start of tracing, not every arrow key or keystroke after it. */
-function remember(changes: Record<string, string | number | undefined>, replace = false) {
-  const next = url()
-  for (const [key, value] of Object.entries(changes)) {
-    if (value === undefined) next.delete(key)
-    else next.set(key, String(value))
-  }
-  history[replace ? 'replaceState' : 'pushState'](null, '', `?${next}`)
-}
-
-async function call(path: string, body?: object) {
-  const response = await fetch(`/api${path}`, body && {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-  })
-  const text = await response.text()
-  const json = text ? JSON.parse(text) : undefined
-  if (!response.ok) throw new Error(json?.message ?? `The server answered ${response.status}`)
-  return json
+/** What is selected: the address first, then what is on screen. */
+function selected(view: ReturnType<typeof readUrl>, shown?: Settings): { scenario: Scenario; variant: Variant } {
+  const scenario = view.scenario ?? shown?.scenario ?? 'ADD_COLUMN'
+  const wanted = view.variant ?? shown?.variant ?? 'BOTH'
+  return { scenario, variant: wanted === 'BOTH_SAFER' && !MIGRATIONS[scenario].safer ? 'BOTH' : wanted }
 }
 
 interface Kept { run: number; settings: Settings; status: string; steppedIn: boolean; sent: number; slow: number }
-
-function readUrl() {
-  const q = url()
-  const id = (key: string) => (q.has(key) ? Number(q.get(key)) : undefined)
-  // unset means "whatever is on screen"
-  const variant = SCENARIOS.find(([v]) => v === q.get('scenario'))?.[0]
-  const chosen: Pick | undefined = q.get('trace') === 'migration' ? { kind: 'migration' }
-    : q.has('trace') ? { kind: 'request', id: Number(q.get('trace')) } : undefined
-  return { variant, chosen, on: id('on'), shown: id('run'), before: id('compare'), t: id('t'),
-    reportSeconds: id('report'), lockTimeoutMs: id('lock_timeout') ?? 100, retries: id('retries') ?? 6 }
-}
-
-/** A finished run fetched from the server, or 'gone' if it is no longer kept. */
-function useRecorded(id: number | undefined) {
-  const [held, setHeld] = useState<{ id: number; source: Source | 'gone' }>()
-  useEffect(() => {
-    if (id === undefined) return
-    let stale = false
-    call(`/runs/${id}/log`)
-      .then((events: Event[]) => !stale && setHeld({ id, source: source(events) }))
-      .catch(() => !stale && setHeld({ id, source: 'gone' }))
-    return () => { stale = true }
-  }, [id])
-  return held && held.id === id ? held.source : undefined
-}
 
 function useMedia(query: string) {
   const [matches, setMatches] = useState(() => matchMedia(query).matches)
@@ -107,50 +41,34 @@ export default function App() {
   const [kept, setKept] = useState<Kept[]>([])
   const narrow = useMedia('(max-width: 600px)')
 
-  const change = (changes: Record<string, string | number | undefined>, replace = false) => {
+  const change = (changes: Changes, replace = false) => {
     remember(changes, replace)
     setView(readUrl())
   }
-  const run = live.run
-  const running = run.id !== 0 && run.phase !== 'ended'
+  const live = liveSource()
+  const run = live.final
+  const running = isRunning(run)
 
   const fetched = useRecorded(!running && view.shown !== run.id ? view.shown : undefined)
-  const main: Source = fetched && fetched !== 'gone' ? fetched : { final: run, at: live.at }
+  const main: Source = fetched && fetched !== 'gone' ? fetched : live
   const earlier = useRecorded(view.before !== main.final.id ? view.before : undefined)
   const before = earlier === 'gone' ? undefined : earlier
   const panels = before ? [before, main] : [main]
   const finished = !running
-  // whole steps of the slider, so that its far end is the end
-  const end = Math.ceil(Math.max(...panels.map((p) => p.final.now)) / STEP) * STEP
-
-  /** The one clock every road on screen is drawn at. */
-  const clock = () => {
-    if (running) return run.phase === 'preparing' ? (before?.final.now ?? 0) : liveTime()
-    if (!head.playing) return Math.min(head.t ?? end, end)
-    const t = (head.t ?? 0) + (performance.now() - head.since) * 1000
-    if (t < end) return t
-    Object.assign(head, { playing: false, t: undefined })
-    return end
-  }
-  const moment = (p: Source, t: number) => {
-    const isLive = p.final === live.run && running
-    const now = isLive ? t : Math.min(t, p.final.now)
-    return { run: isLive ? live.run : p.at(now), now, over: !isLive && now >= p.final.now }
-  }
 
   const start = useCallback(async (again?: Settings) => {
     const v = readUrl()
-    const shown = live.run.settings
+    const shown = liveSource().final.settings
     setRefused(undefined)
-    Object.assign(head, { playing: false, t: undefined })
+    player.seek(undefined)
     // a second run keeps the first beside it, and is sent exactly what the first was sent
     remember({ compare: again ? v.shown : undefined, run: undefined, t: undefined, trace: undefined, on: undefined,
-      ...(again && { scenario: 'BOTH_LOCK_TIMEOUT', report: again.reportSeconds }) })
+      ...(again && { migration: again.scenario, send: 'BOTH_SAFER', report: again.reportSeconds }) })
     setView(readUrl())
     try {
       await call('/runs', {
         ...(again ?? { reportSeconds: v.reportSeconds ?? shown?.reportSeconds }),
-        variant: again ? 'BOTH_LOCK_TIMEOUT' : v.variant ?? shown?.variant ?? 'BOTH',
+        ...(again ? { variant: 'BOTH_SAFER' } : selected(v, shown)),
         lockTimeoutMs: v.lockTimeoutMs, retries: v.retries,
       })
     } catch (e) {
@@ -159,28 +77,17 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    const events = new EventSource('/api/events')
-    events.onmessage = (message) => {
-      const batch: { run: number; from: number; events: Event[] } = JSON.parse(message.data)
-      if (batch.from === 0) live = newLive()
-      for (const e of batch.events) {
-        live.events.push(e)
-        apply(live.run, e)
-      }
-      live.received = performance.now()
-    }
-    events.onopen = () => setLost(false)
-    events.onerror = () => setLost(true)
+    const unfollow = follow(setLost)
     const tick = setInterval(() => setTick((n) => n + 1), 200)
     const back = () => {
       const v = readUrl()
-      Object.assign(head, { playing: false, t: v.t === undefined ? undefined : v.t * 1000 })
+      player.seek(v.t === undefined ? undefined : v.t * 1000)
       setView(v)
     }
     back()
     addEventListener('popstate', back)
     return () => {
-      events.close()
+      unfollow()
       clearInterval(tick)
       removeEventListener('popstate', back)
     }
@@ -222,15 +129,16 @@ export default function App() {
     call('/runs').then(setKept).catch(() => setKept([]))
   }, [ended])
 
-  const at = clock()
-  const moments = panels.map((p) => moment(p, at))
+  const { at, end, moments } = frame(panels)
   const shownRun = main.final
-  const variant = view.variant ?? shownRun.settings?.variant ?? 'BOTH'
+  const { scenario, variant } = selected(view, shownRun.settings)
+  const words = MIGRATIONS[scenario]
   const migrationAlive = running && run.migration.length > 0 && !migrationOver(run)
   const reportRunning = running && run.report.length > 0 && run.report.at(-1)!.end === undefined
   const current = moments.at(-1)!
   const story: Story = before && finished ? compare(before.final, shownRun) : narrate(current.run, current.now)
   const canAgain = finished && shownRun.settings?.variant === 'BOTH' && shownRun.status === 'DONE' && !shownRun.steppedIn.length
+  const safer = shownRun.settings && MIGRATIONS[shownRun.settings.scenario].safer
   const cancel = (target: string) => call('/runs/current/cancel', { target }).catch((e: Error) => setRefused(e.message))
 
   const traced = hover ?? (view.chosen && view.on !== undefined ? { on: view.on, pick: view.chosen } : undefined)
@@ -245,25 +153,24 @@ export default function App() {
     // the longest of any road on screen
     const found = moments.flatMap((m) => {
       const r = counts(m.run, m.now).slowest
-      return r ? [{ on: m.run.id, id: r.id, took: latency(r, Math.min(r.end ?? m.now, m.now)) }] : []
+      return r ? [{ on: m.run.id, id: r.id, took: latency(r, m.now) }] : []
     }).sort((a, b) => b.took - a.took)[0]
     if (found) choose(found.on, { kind: 'request', id: found.id })
   }
 
   const seek = (t: number) => {
-    Object.assign(head, { playing: false, t: t >= end ? undefined : t })
+    player.seek(t >= end ? undefined : t)
     setTick((n) => n + 1)
   }
-  const rest = () => change({ t: head.t === undefined ? undefined : Math.round(head.t / 1000) }, true)
+  const rest = () => change({ t: player.rest === undefined ? undefined : Math.round(player.rest / 1000) }, true)
   const play = () => {
-    if (head.playing) {
-      seek(clock())
+    if (player.playing) {
+      seek(frame(panels).at)
       return rest()
     }
-    Object.assign(head, { playing: true, since: performance.now(), t: clock() >= end ? 0 : clock() })
+    player.play(frame(panels).at, end)
     // the address says where the clock rests, and it is not resting
     change({ t: undefined }, true)
-    setTick((n) => n + 1)
   }
 
   const sign = lost ? <Sign tone="jam" text="Lost the server." detail="Start it again and this page reconnects by itself." />
@@ -272,11 +179,16 @@ export default function App() {
 
   const settings = (
     <div className="controls">
+      <label className="field">Migration
+        <select value={scenario} onChange={(e) => change({ migration: e.target.value })}>
+          {Object.entries(MIGRATIONS).map(([value, m]) => <option key={value} value={value}>{m.name}</option>)}
+        </select>
+      </label>
       <fieldset>
         <legend>What to send down the road</legend>
-        {SCENARIOS.map(([value, label]) => (
+        {[...SENDS, ...(words.safer ? [['BOTH_SAFER', `Both, ${words.safer.how}`] as const] : [])].map(([value, label]) => (
           <label key={value}>
-            <input type="radio" name="scenario" checked={variant === value} onChange={() => change({ scenario: value })} />
+            <input type="radio" name="send" checked={variant === value} onChange={() => change({ send: value })} />
             <span>{label}</span>
           </label>
         ))}
@@ -286,7 +198,7 @@ export default function App() {
           {[3, 5, 8].map((s) => <option key={s} value={s}>{s} s</option>)}
         </select>
       </label>
-      {variant === 'BOTH_LOCK_TIMEOUT' && <>
+      {variant === 'BOTH_SAFER' && words.safer!.retries && <>
         <label className="field">lock_timeout, ms
           <input type="number" min={10} max={10000} step={10} value={view.lockTimeoutMs} onChange={(e) => change({ lock_timeout: e.target.value }, true)} />
         </label>
@@ -294,18 +206,10 @@ export default function App() {
           <input type="number" min={0} max={20} value={view.retries} onChange={(e) => change({ retries: e.target.value }, true)} />
         </label>
       </>}
-      {finished && kept.length > 1 && (
-        <label className="field">Show beside it
-          <select value={before ? before.final.id : ''} onChange={(e) => change({ compare: e.target.value || undefined, t: undefined })}>
-            <option value="">no other run</option>
-            {kept.filter((k) => k.run !== shownRun.id).reverse().map((k) => (
-              <option key={k.run} value={k.run}>{new Date(k.run).toLocaleTimeString()} {named(k.settings.variant)}, {k.settings.reportSeconds} s</option>
-            ))}
-          </select>
-        </label>
-      )}
     </div>
   )
+
+  const note = words.note && <p className="note">{words.note}</p>
 
   const actions = (
     <div className="actions">
@@ -314,15 +218,15 @@ export default function App() {
         <button onClick={() => cancel('migration')} disabled={!migrationAlive}>Cancel the migration</button>
         <button onClick={() => cancel('run')}>Stop the run</button>
       </> : <>
-        <button className={canAgain ? '' : 'go'} onClick={() => start()} disabled={lost || !!down}>Start the run</button>
-        {canAgain && <button className="go" onClick={() => start(shownRun.settings)} disabled={lost || !!down}>Run it again with lock_timeout</button>}
+        <button className={canAgain && safer ? '' : 'go'} onClick={() => start()} disabled={lost || !!down}>Start: {sendName(variant, scenario)}</button>
+        {canAgain && safer && <button className="go" onClick={() => start(shownRun.settings)} disabled={lost || !!down}>Run it again {safer.how}</button>}
       </>}
     </div>
   )
 
   const trace = (
     <div className="trace">
-      <p aria-live={running || head.playing ? 'off' : 'polite'}>
+      <p aria-live={running || player.playing ? 'off' : 'polite'}>
         {panel && traced?.pick.kind === 'migration' ? explainMigration(panel.run, panel.now)
           : panel && request && request.due <= panel.now ? explain(panel.run, request, panel.now)
           : 'Point at anything slow to see what held it.'}
@@ -331,16 +235,23 @@ export default function App() {
     </div>
   )
 
-  const time = moments.length ? at : 0
   const playback = (
     <div className="playback">
-      <button onClick={play} disabled={!finished || !end}>{head.playing ? 'Pause' : 'Play'}</button>
+      <button onClick={play} disabled={!finished || !end}>{player.playing ? 'Pause' : 'Play'}</button>
       <input
-        type="range" min={0} max={end || 1} step={STEP} value={time} disabled={!finished || !end}
-        aria-label="Moment of the run" aria-valuetext={`${(time / 1e6).toFixed(2)} seconds`}
+        type="range" min={0} max={end || 1} step={STEP} value={at} disabled={!finished || !end}
+        aria-label="Moment of the run" aria-valuetext={`${(at / 1e6).toFixed(2)} seconds`}
         onChange={(e) => seek(Number(e.target.value))} onPointerUp={rest} onKeyUp={rest}
       />
-      <output>{(time / 1e6).toFixed(2)} s</output>
+      <output>{(at / 1e6).toFixed(2)} s</output>
+      {finished && kept.length > 1 && (
+        <select aria-label="Show beside it" value={before ? before.final.id : ''} onChange={(e) => change({ compare: e.target.value || undefined, t: undefined })}>
+          <option value="">no run beside it</option>
+          {kept.filter((k) => k.run !== shownRun.id).reverse().map((k) => (
+            <option key={k.run} value={k.run}>beside: {new Date(k.run).toLocaleTimeString()} {MIGRATIONS[k.settings.scenario].name}, {sendName(k.settings.variant, k.settings.scenario)}, {k.settings.reportSeconds} s</option>
+          ))}
+        </select>
+      )}
     </div>
   )
 
@@ -363,14 +274,12 @@ export default function App() {
               <Heading p={p} other={panels[1 - i]} moment={m} running={running && p === main} at={at} end={end} kept={kept} />
               <Road
                 view={() => {
-                  const t = clock()
-                  const now = moment(p, t)
-                  const until = Math.max(...panels.map((q) => q.final.now))
-                  return { ...now, until, compact: !!before, most: Math.max(...panels.map((q) => {
-                    const other = moment(q, t)
+                  const now = frame(panels).moments
+                  return {
+                    ...now[i], compact: !!before, until: Math.max(...panels.map((q) => q.final.now)),
                     // a finished run sets the scale from the start, so the queue beside it does not rescale
-                    return q.final === live.run && running ? worst(other.run, other.now) : worst(q.final, q.final.now)
-                  })) }
+                    most: Math.max(...panels.map((q, j) => (now[j].run === run && running ? worst(run, now[j].now) : worst(q.final, q.final.now)))),
+                  }
                 }}
                 chosen={traced?.on === m.run.id ? traced.pick : undefined}
                 onHover={(pk) => setHover(pk && { on: m.run.id, pick: pk })}
@@ -387,12 +296,12 @@ export default function App() {
     <main>
       <header>
         <h1>pileup</h1>
-        <p>A database migration needs a table to itself for a moment. Watch who else has to wait while it does.</p>
+        <p>A database migration can make everyone else wait. Watch who, why, and for how long.</p>
       </header>
       {sign}
       {refused && <p role="alert" className="refused">{refused}</p>}
       {/* the buttons come before the settings, so that choosing lock_timeout cannot move them */}
-      {narrow ? <>{stage}{actions}{trace}{settings}</> : <><div className="bar">{actions}{trace}</div>{settings}{stage}</>}
+      {narrow ? <>{stage}{actions}{trace}{settings}{note}</> : <><div className="bar">{actions}{trace}</div>{settings}{note}{stage}</>}
       <Legend run={shownRun} compact={!!before} />
       {shownRun.settings && (
         <footer>
@@ -418,7 +327,7 @@ function Sign({ tone, text, detail }: Story) {
 
 /** Says which run a road is, and for two side by side, how each came out. */
 function Heading({ p, other, moment, running, at, end, kept }: {
-  p: Source; other?: Source; moment: { run: Run; now: number; over: boolean }; running: boolean; at: number; end: number; kept: Kept[]
+  p: Source; other?: Source; moment: Moment; running: boolean; at: number; end: number; kept: Kept[]
 }): ReactNode {
   const s = p.final.settings
   if (!s) return null
@@ -426,7 +335,7 @@ function Heading({ p, other, moment, running, at, end, kept }: {
     : ` The report is slowed on purpose: it reads the table, then sleeps for ${s.reportSeconds} s (pg_sleep).`
   if (!other) {
     const tense = running ? 'On the road now' : at < end ? 'Replaying' : 'Last run'
-    return <p className="shown">{tense}: <strong>{named(s.variant)}</strong>, {s.rate} requests a second.{report}</p>
+    return <p className="shown">{tense}: <strong>{MIGRATIONS[s.scenario].name.toLowerCase()}, {sendName(s.variant, s.scenario)}</strong>, {s.rate} requests a second.{report}</p>
   }
   // the same settings run more than once: say how far the results spread
   const same = kept.filter((k) => !k.steppedIn && k.status === 'DONE' && sameSettings(k.settings, s))
@@ -456,7 +365,7 @@ function outcomeSoFar({ run, now }: { run: Run; now: number }) {
 }
 
 const sameSettings = (a: Settings, b: Settings) =>
-  (['variant', 'seed', 'rate', 'pool', 'reportSeconds', 'lockTimeoutMs', 'retries', 'sampling'] as const).every((k) => a[k] === b[k])
+  (['scenario', 'variant', 'seed', 'rate', 'pool', 'reportSeconds', 'lockTimeoutMs', 'retries', 'sampling'] as const).every((k) => a[k] === b[k])
 
 interface View { run: Run; now: number; over: boolean; until: number; most: number; compact: boolean }
 
@@ -538,7 +447,7 @@ function Legend({ run, compact }: { run: Run; compact: boolean }) {
       <li><i className="fast" />A request on a connection. Anything shorter than {duration(tick)} is drawn that wide.</li>
       <li><i className="stuck" />Stuck in Postgres, waiting for a lock.</li>
       <li><i className="queued" />Waiting for a free connection.</li>
-      <li><i className="barrier" />Barrier half down: the migration is waiting. Right across: it has the table (drawn far wider than the moment it lasts).</li>
+      <li><i className="barrier" />Barrier half down: the migration is waiting for its lock. Right across: it got it (its width is not how long that lasts). A plain index build holds up only updates there, not reads.</li>
       <li><i className="hollow" />Outline only: failed (solid line) or cancelled (dashed).</li>
       <li>With a road focused, the arrow keys step through the slow requests.</li>
     </ul>

@@ -32,7 +32,11 @@ class RunTest {
     }
 
     static Settings quick(Variant variant) {
-        return new Settings(variant, 7, 200, 10, 2, 100, 4, true);
+        return quick(Scenario.ADD_COLUMN, variant);
+    }
+
+    static Settings quick(Scenario scenario, Variant variant) {
+        return new Settings(scenario, variant, 7, 200, 10, 2, 100, 4, true);
     }
 
     @Test
@@ -61,12 +65,65 @@ class RunTest {
 
     @Test
     void lockTimeoutLetsTrafficPastAndTheMigrationRetries() {
-        var log = finishedRun(quick(Variant.BOTH_LOCK_TIMEOUT));
+        var log = finishedRun(quick(Variant.BOTH_SAFER));
 
         var attempts = of(log, Event.JobEnded.class).stream().filter(e -> e.job() == Job.MIGRATION).toList();
         assertEquals(Outcome.LOCK_TIMEOUT, attempts.getFirst().outcome());
         assertEquals(Outcome.COMPLETED, attempts.getLast().outcome());
         assertEquals(0, slow(log));
+    }
+
+    @Test
+    void everyScenarioRunsBothWaysAndLeavesTheTableAsPromised() throws SQLException {
+        var promised = Map.of(
+                Scenario.INDEX, "select indisvalid from pg_index where indexrelid = 'orders_customer'::regclass",
+                Scenario.NOT_NULL, """
+                        select attnotnull and not exists (select from pg_constraint where conname = 'orders_customer_present')
+                        from pg_attribute where attrelid = 'orders'::regclass and attname = 'customer_id'""",
+                Scenario.COLUMN_TYPE, "select atttypid = 'bigint'::regtype from pg_attribute "
+                        + "where attrelid = 'orders'::regclass and attname = 'customer_id'");
+        for (var entry : promised.entrySet()) {
+            for (var variant : List.of(Variant.BOTH, Variant.BOTH_SAFER)) {
+                if (variant == Variant.BOTH_SAFER && entry.getKey().safer == null) continue;
+                var log = finishedRun(quick(entry.getKey(), variant));
+                var what = entry.getKey() + " " + variant;
+                assertEquals(Outcome.COMPLETED, of(log, Event.JobEnded.class).stream()
+                        .filter(e -> e.job() == Job.MIGRATION).toList().getLast().outcome(), what);
+                assertEveryRequestEndedOnce(log);
+                try (var c = DATABASE.connect(); var row = c.createStatement().executeQuery(entry.getValue())) {
+                    assertTrue(row.next() && row.getBoolean(1), what);
+                }
+            }
+        }
+    }
+
+    @Test
+    void theSaferWaysDoNotMakeTrafficQueueBehindTheReport() {
+        // neither waits in front of the traffic for longer than lock_timeout, if it waits in front of it at all
+        assertEquals(0, slow(finishedRun(quick(Scenario.INDEX, Variant.BOTH_SAFER))));
+        assertEquals(0, slow(finishedRun(quick(Scenario.NOT_NULL, Variant.BOTH_SAFER))));
+        assertTrue(slow(finishedRun(quick(Scenario.NOT_NULL, Variant.BOTH))) > 100);
+    }
+
+    @Test
+    void theCheckedRouteCanBeRunAgainAfterGivingUpPartWay() throws SQLException {
+        DATABASE.restore(Scenario.NOT_NULL.setup);
+        try (var c = DATABASE.connect(); var statement = c.createStatement()) {
+            // as a try that gave up after its first step leaves the table
+            statement.execute("alter table orders add constraint orders_customer_present "
+                    + "check (customer_id is not null) not valid");
+            statement.execute(Scenario.NOT_NULL.safer);
+            var row = statement.executeQuery("select attnotnull, (select count(*) from pg_constraint "
+                    + "where conname = 'orders_customer_present') from pg_attribute "
+                    + "where attrelid = 'orders'::regclass and attname = 'customer_id'");
+            assertTrue(row.next() && row.getBoolean(1));
+            assertEquals(0, row.getInt(2));
+        }
+    }
+
+    @Test
+    void aTypeChangeHasNoSaferWayToAskFor() {
+        assertThrows(IllegalArgumentException.class, () -> quick(Scenario.COLUMN_TYPE, Variant.BOTH_SAFER));
     }
 
     @Test
@@ -146,7 +203,7 @@ class RunTest {
         Predicate<Event> gaveUp = e -> e instanceof Event.JobEnded j && j.outcome() == Outcome.LOCK_TIMEOUT;
         Predicate<Event> retrying = e -> e instanceof Event.JobStarted s && s.job() == Job.MIGRATION && s.attempt() == 2;
         for (var moment : List.of(gaveUp, retrying)) {
-            var run = new Run(DATABASE, new Settings(Variant.BOTH_LOCK_TIMEOUT, 7, 100, 10, 4, 100, 6, true));
+            var run = new Run(DATABASE, new Settings(Scenario.ADD_COLUMN, Variant.BOTH_SAFER, 7, 100, 10, 4, 100, 6, true));
             var thread = Thread.ofPlatform().start(run::execute);
             await(run, moment);
             assertTrue(run.cancelMigration());
@@ -159,7 +216,7 @@ class RunTest {
     @Test
     void finishedRunsAreKeptWithTheirResult() throws Exception {
         var api = new Api(DATABASE);
-        var start = new Api.Start(Variant.BOTH, 7L, 200, 10, 2, null, null, null);
+        var start = new Api.Start(null, Variant.BOTH, 7L, 200, 10, 2, null, null, null);
         long first = api.start(start).getBody().get("run");
         while (api.runs().isEmpty()) Thread.sleep(100);
 

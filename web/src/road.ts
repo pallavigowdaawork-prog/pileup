@@ -1,5 +1,5 @@
 // The road: time runs left to right, one lane per connection, the queue for a connection on the slip road below.
-import { blockedUntil, duration, number, type Attempt, type Request, type Run } from './model.ts'
+import { blockedUntil, closesRoad, duration, number, type Attempt, type Request, type Run } from './model.ts'
 
 export type Pick = { kind: 'request'; id: number } | { kind: 'migration' }
 
@@ -14,7 +14,7 @@ export const tickWidth = (width: number) => (width < 600 ? 1 : 2)
 export function layout(width: number, run: Run, until = 0, compact = false) {
   const pool = run.settings?.pool ?? 40
   const lane = width < 600 ? (compact ? 3 : 4) : compact || pool > 48 ? 5 : 6
-  const slip = compact ? 90 : SLIP
+  const slip = compact ? 56 : SLIP
   const reportY = AXIS + CAPTION
   const migrationY = reportY + BAND + CAPTION
   const roadY = migrationY + BAND + CAPTION
@@ -110,7 +110,7 @@ export function draw(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: nu
     ctx.fillStyle = barrier
     ctx.fillRect(at - 4, l.roadY, 8, length)
   }
-  for (const m of run.migration) {
+  for (const m of closesRoad(run.settings) ? run.migration : []) {
     if (m.start > now) continue
     if (m.blockedFrom! <= now) gate(x(m.start), (l.pool * l.lane) / 2)
     if (m.outcome === 'COMPLETED' && m.end! <= now) gate(x(m.blockedTo ?? m.start), l.pool * l.lane)
@@ -204,10 +204,17 @@ function migrations(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: num
     if (m.start > now) break
     last = m
     const waitedTo = !(m.blockedFrom! <= now) ? m.start : Math.min(blockedUntil(m, now), now)
+    // one that locks nobody out works before it waits: the work is plain, and only the wait is striped
+    let from = m.start
+    if (!closesRoad(run.settings)) {
+      ctx.fillStyle = c.paint
+      ctx.fillRect(x(m.start), y + BAND / 2 - 1, x(Math.min(m.end ?? now, now)) - x(m.start), BAND / 2 - 3)
+      from = Math.min(m.blockedFrom ?? now, now)
+    }
     ctx.fillStyle = barrier
-    ctx.fillRect(x(m.start), y + BAND / 2 - 1, x(waitedTo) - x(m.start), BAND / 2 - 3)
+    ctx.fillRect(x(from), y + BAND / 2 - 1, Math.max(0, x(waitedTo) - x(from)), BAND / 2 - 3)
     if (m.end === undefined || m.end > now) continue
-    if (m.outcome === 'COMPLETED') ctx.fillRect(x(m.blockedTo ?? m.start), y + 2, Math.max(4, x(m.end!) - x(m.blockedTo ?? m.start)), BAND - 4)
+    if (m.outcome === 'COMPLETED' && closesRoad(run.settings)) ctx.fillRect(x(m.blockedTo ?? m.start), y + 2, Math.max(4, x(m.end!) - x(m.blockedTo ?? m.start)), BAND - 4)
     if (m.outcome === 'LOCK_TIMEOUT') {
       ctx.fillStyle = c.paint
       ctx.fillRect(x(m.end!), y + 6, 1.5, BAND - 12)
@@ -217,7 +224,7 @@ function migrations(ctx: CanvasRenderingContext2D, l: Layout, run: Run, now: num
   const outcome = last.end !== undefined && last.end <= now ? last.outcome : undefined
   const state = outcome === 'COMPLETED' ? 'done' : outcome === 'CANCELLED' ? 'cancelled'
     : outcome === 'LOCK_TIMEOUT' ? `gave up, try ${last.attempt}` : outcome === 'FAILED' ? 'failed'
-    : last.blockedFrom! <= now ? `waiting ${duration(now - last.start)} for the table` : 'running'
+    : last.blockedFrom! <= now ? `waiting ${duration(now - (closesRoad(run.settings) ? last.start : last.blockedFrom!))} for the ${closesRoad(run.settings) ? 'table' : 'report'}` : 'running'
   const end = x(Math.min(last.end ?? now, now))
   label(ctx, l, state, end + 4, end + 4, y + BAND / 2, c.paint, c.paint, c.asphalt)
 }
