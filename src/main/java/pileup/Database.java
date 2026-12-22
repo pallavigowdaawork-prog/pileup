@@ -4,7 +4,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.Properties;
 
 /** The practice database and the template it is restored from. */
 public final class Database {
@@ -28,7 +27,8 @@ public final class Database {
     }
 
     public void ping() throws SQLException {
-        open("postgres").close();
+        // a frozen server still accepts the connection, so reading from it needs a limit too
+        open("postgres?socketTimeout=5").close();
     }
 
     public boolean hasTemplate() throws SQLException {
@@ -84,11 +84,7 @@ public final class Database {
     }
 
     private Connection open(String database) throws SQLException {
-        var properties = new Properties();
-        properties.setProperty("user", "pileup");
-        properties.setProperty("password", "pileup");
-        properties.setProperty("connectTimeout", "5");
-        properties.setProperty("ApplicationName", "pileup");
-        return DriverManager.getConnection(serverUrl + database, properties);
+        String options = (database.contains("?") ? "&" : "?") + "connectTimeout=5&cancelSignalTimeout=2&ApplicationName=pileup";
+        return DriverManager.getConnection(serverUrl + database + options, "pileup", "pileup");
     }
 }

@@ -30,14 +30,6 @@ public record Settings(Scenario scenario, Variant variant, long seed, int rate, 
         return reportSeconds + 3;
     }
 
-    public boolean runsReport() {
-        return variant != Variant.MIGRATION_ONLY;
-    }
-
-    public boolean runsMigration() {
-        return variant != Variant.REPORT_ONLY;
-    }
-
     String migrationSql() {
         return variant == Variant.BOTH_SAFER ? scenario.safer : scenario.plain;
     }

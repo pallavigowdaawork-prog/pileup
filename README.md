@@ -83,11 +83,11 @@ The screen never leads with a median or an average: about half of all requests c
 
 ## Known limits
 
-- Four fixed migrations on one table of 500,000 rows. How long an index build, a check or a rewrite takes depends on the table and the machine.
+- Four fixed migrations on one table of 500,000 rows. Autovacuum is off on it, so that no vacuum gets in the migration's way; a real table would have it on. How long an index build, a check or a rewrite takes depends on the table and the machine.
 - Two runs are compared only if both ran to the end, nobody stepped in, and they were sent the same requests. Each side is one run, not an average; if the server holds several runs with the same settings, the spread of their slow counts is shown.
-- "Made N requests take more than half a second" counts requests a lock sample saw behind the migration, or that queued for a connection while they held all of them. An occasional update takes some tens of milliseconds with no lock in sight; tracing it says that no lock explains it.
+- The page names a cause only if it saw it. A request counts against the migration for the time a lock sample saw it waiting behind the migration, and for the time it queued for a connection while at least half of the connections were held that way, until the queue had drained; it is counted if that time alone is over half a second, or is most of what the request took. Other slow requests are counted apart: the page names a session from outside the run if it saw them wait behind one, a silence of the app or the database if the lock samples stopped, and otherwise says the cause is unknown. It cannot tell the app stopping from the database stopping, and a disturbance shorter than 250 ms is not noticed. An occasional update takes some tens of milliseconds with no lock in sight; tracing it says that no lock explains it.
 - For `create index concurrently` the screen draws the wait it saw for other transactions; it does not show the phases of the build.
-- Locks are read every 40 ms. A shorter wait is usually not seen; hatching starts where a wait was first seen; "the migration finished in under N ms" is an upper bound from the last sample that saw it waiting.
+- Locks are read every 40 ms. A shorter wait is usually not seen; hatching starts where a wait was first seen; "a migration that ran for under N ms" is an upper bound: the time of its last try less the waits the samples saw.
 - Requests are far shorter than a pixel, so they are drawn with a minimum width (the legend says what it is).
 - One run at a time. The last 20 are kept, in memory, until the server restarts. Rate, pool size and seed can be set through `POST /api/runs` but not on the screen.
 - No login: it is bound to 127.0.0.1 and runs only its own statements.

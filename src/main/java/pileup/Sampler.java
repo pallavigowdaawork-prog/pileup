@@ -42,10 +42,10 @@ final class Sampler {
 
         Map<String, List<String>> blocked = new LinkedHashMap<>();
         waiting.forEach((pid, blockers) -> {
-            String who = name(pid, before, after);
-            if (who.equals("other")) return;
+            String who = name(pid, jobs, before, after);
+            if (who.equals("other") || who.equals("outside")) return;
             var by = new ArrayList<String>();
-            for (int blocker : blockers) by.add(name(blocker, before, after));
+            for (int blocker : blockers) by.add(name(blocker, jobs, before, after));
             blocked.put(who, by);
         });
         long took = answered - asked;
@@ -58,11 +58,15 @@ final class Sampler {
         return holders;
     }
 
-    /** A request is only named if it held the connection both before and after the query. */
-    private String name(int pid, Map<Integer, Integer> before, Map<Integer, Integer> after) {
+    /**
+     * A request is only named if it held the connection both before and after the query; "other" is one of
+     * ours that could not be named, "outside" a session this run did not open.
+     */
+    static String name(int pid, Map<Integer, String> jobs, Map<Integer, Integer> before, Map<Integer, Integer> after) {
         String job = jobs.get(pid);
         if (job != null) return job;
-        int request = before.getOrDefault(pid, 0);
-        return request != 0 && request == after.get(pid) ? "r" + request : "other";
+        Integer request = before.get(pid);
+        if (request == null) return "outside";
+        return request != 0 && request.equals(after.get(pid)) ? "r" + request : "other";
     }
 }
