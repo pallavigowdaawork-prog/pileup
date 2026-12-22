@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { depths } from './road.ts'
-import { apply, chain, counts, emptyRun, explain, migrationOver, narrate, type Event, type Run } from './model.ts'
+import { depths, worst } from './road.ts'
+import { apply, BEHIND, cause, chain, compare, counts, emptyRun, explain, fold, migrationOver, narrate, replay, type Event, type Run } from './model.ts'
 
 const settings = { variant: 'BOTH', seed: 1, rate: 400, pool: 2, reportSeconds: 3, lockTimeoutMs: 100, retries: 6, sampling: true } as const
 const blocked = { migration: ['report'], r1: ['migration'], r2: ['migration'] }
@@ -69,6 +69,7 @@ test('a migration cancelled between retries is reported as cancelled, not as giv
   assert.equal(migrationOver(run), true)
   apply(run, { type: 'RunEnded', t: 2_000_000, status: 'DONE', message: null })
   assert.match(narrate(run, run.now).detail!, /migration was cancelled/)
+  assert.doesNotMatch(narrate(run, run.now).text, /gave up/)
 })
 
 test('a later, shorter sample does not hide what was behind the migration', () => {
@@ -80,7 +81,7 @@ test('a later, shorter sample does not hide what was behind the migration', () =
 test('a queued request is traced through the pool to what held the connections', () => {
   const run = build(log)
   assert.equal(explain(run, run.requests[2], run.now),
-    'Request 3, reading order 33, took 2.4 s. It waited 2.4 s for a free connection because 2 of the 2 connections were held by requests stuck behind the migration, which was waiting for the report.')
+    'Request 3, reading order 33, took 2.4 s. Nearly all of that was waiting for a free connection, because all 2 connections were held by requests stuck behind the migration, which was waiting for the report.')
 })
 
 test('requests still waiting count as slow while the jam lasts', () => {
@@ -94,7 +95,100 @@ test('requests still waiting count as slow while the jam lasts', () => {
 test('the verdict counts every ending and leads with the slow requests, not an average', () => {
   const run = build(log)
   const story = narrate(run, run.now)
-  assert.equal(story.text, '3 of 3 requests took more than half a second. The slowest took 2.5 s.')
+  assert.equal(story.text, 'A migration that ran for under 15 ms made 3 of 3 requests take more than half a second.')
+  assert.match(story.detail!, /slowest took 2.5 s.*waited 2.5 s for the table/)
   const c = counts(run, run.now)
   assert.equal(c.completed + c.failed + c.cancelled, c.sent)
+})
+
+/** A first try that gives up, and a second that gets the table, with requests either side of each. */
+const retried: Event[] = [
+  { ...log[0], settings: { ...settings, variant: 'BOTH_LOCK_TIMEOUT' } } as Event, log[1],
+  { type: 'JobStarted', t: 1_000_000, job: 'REPORT', attempt: 1 },
+  { type: 'Due', t: 1_200_000, id: 1, write: false, row: 1, sent: 1_200_000 },
+  { type: 'Started', t: 1_200_100, id: 1, lane: 0 },
+  { type: 'Finished', t: 1_201_000, id: 1, outcome: 'COMPLETED', error: null },
+  { type: 'JobStarted', t: 1_500_000, job: 'MIGRATION', attempt: 1 },
+  { type: 'Due', t: 1_510_000, id: 2, write: false, row: 2, sent: 1_510_000 },
+  { type: 'Started', t: 1_510_100, id: 2, lane: 1 },
+  { type: 'Sample', t: 1_540_000, took: 900, blocked: { migration: ['report'], r2: ['migration'] } },
+  { type: 'JobEnded', t: 1_600_000, job: 'MIGRATION', attempt: 1, outcome: 'LOCK_TIMEOUT', error: 'lock timeout' },
+  { type: 'Finished', t: 1_601_000, id: 2, outcome: 'COMPLETED', error: null },
+  { type: 'JobStarted', t: 2_700_000, job: 'MIGRATION', attempt: 2 },
+  { type: 'Sample', t: 2_740_000, took: 900, blocked: { migration: ['report'] } },
+  { type: 'JobEnded', t: 2_780_000, job: 'REPORT', attempt: 1, outcome: 'COMPLETED', error: null },
+  { type: 'JobEnded', t: 2_785_000, job: 'MIGRATION', attempt: 2, outcome: 'COMPLETED', error: null },
+  { type: 'Due', t: 3_000_000, id: 3, write: true, row: 3, sent: 3_000_000 },
+  { type: 'Started', t: 3_000_100, id: 3, lane: 0 },
+  { type: 'Finished', t: 3_001_000, id: 3, outcome: 'COMPLETED', error: null },
+  { type: 'RunEnded', t: 3_010_000, status: 'DONE', message: null },
+]
+
+const picture = (run: Run, now: number) => {
+  const { slowest, ...rest } = counts(run, now)
+  return { ...rest, slowest: slowest?.id, story: narrate(run, now) }
+}
+
+test('playback of a log gives the same picture as the live run did at that moment', () => {
+  for (const events of [log, retried]) {
+    // live, the events arrive in batches 50 ms apart, and the screen is drawn a margin behind the newest
+    const live = emptyRun()
+    const playback = replay(events)
+    let next = 0
+    for (let wall = 0; next < events.length; wall += 50_000) {
+      while (next < events.length && events[next].t <= wall) apply(live, events[next++])
+      for (let since = 0; since < 50_000; since += 10_000) {
+        const shown = Math.min(live.now, live.now - BEHIND + since)
+        if (live.phase !== 'running' || shown < 0) continue
+        assert.deepEqual(picture(live, shown), picture(playback(shown), shown), `at ${shown}`)
+      }
+    }
+  }
+})
+
+test('the longest queue there has been is never below the number waiting now', () => {
+  const run = fold(log)
+  for (let t = 0; t <= run.now; t += 7_000) assert.ok(worst(run, t) >= counts(run, t).waiting, `at ${t}`)
+  assert.equal(worst(run, run.now), 1)
+})
+
+test('a moment in the past shows nothing that had not happened yet', () => {
+  const run = replay(log)(1_515_000)
+  assert.deepEqual([counts(run, 1_515_000).sent, counts(run, 1_515_000).stuck, counts(run, 1_515_000).slow], [1, 0, 0])
+})
+
+test('only what the migration held up is laid at its door', () => {
+  const run = fold(log)
+  assert.deepEqual(run.requests.map((r) => cause(run, r, run.now)), ['lock', 'lock', 'pool'])
+  // a request that was slow on its connection with no lock in sight
+  const quiet = fold([
+    log[0], log[1],
+    { type: 'Due', t: 100_000, id: 1, write: true, row: 5, sent: 100_000 },
+    { type: 'Started', t: 100_100, id: 1, lane: 0 },
+    { type: 'Finished', t: 312_100, id: 1, outcome: 'COMPLETED', error: null },
+  ])
+  assert.equal(cause(quiet, quiet.requests[0], quiet.now), undefined)
+  assert.match(explain(quiet, quiet.requests[0], quiet.now), /212 ms on its connection and was never seen waiting for a lock, so no lock explains/)
+})
+
+test('a migration that gave up says so in the headline', () => {
+  const run = fold([
+    { ...log[0], settings: { ...settings, variant: 'BOTH_LOCK_TIMEOUT', retries: 0 } } as Event, log[1],
+    { type: 'Due', t: 100_000, id: 1, write: false, row: 5, sent: 100_000 },
+    { type: 'Started', t: 100_100, id: 1, lane: 0 },
+    { type: 'Finished', t: 101_000, id: 1, outcome: 'COMPLETED', error: null },
+    { type: 'JobStarted', t: 1_500_000, job: 'MIGRATION', attempt: 1 },
+    { type: 'JobEnded', t: 1_600_000, job: 'MIGRATION', attempt: 1, outcome: 'LOCK_TIMEOUT', error: 'lock timeout' },
+    { type: 'RunEnded', t: 2_000_000, status: 'DONE', message: null },
+  ])
+  assert.match(narrate(run, run.now).text, /^The migration gave up after 1 try, so the column was not added\./)
+})
+
+test('two runs are compared only if they were sent the same traffic and nobody stepped in', () => {
+  const before = fold(log)
+  assert.match(compare(before, fold(log)).text, /3 of 3 requests took more than half a second/)
+  const other = fold(log.map((e) => (e.type === 'Due' && e.id === 2 ? { ...e, row: 99 } : e)))
+  assert.match(compare(before, other).text, /not sent the same traffic/)
+  const touched = fold([...log.slice(0, -1), { type: 'SteppedIn', t: 4_009_000, action: 'cancelled the report' }, log.at(-1)!])
+  assert.match(compare(before, touched).text, /you stepped in/)
 })

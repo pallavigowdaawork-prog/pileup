@@ -30,7 +30,12 @@ export interface Span {
   behind?: string[]
 }
 /** `queued`: every connection was taken when it was sent, so it had to wait for one. */
-export interface Request extends Span { id: number; write: boolean; row: number; due: number; queued: boolean; lane?: number }
+export interface Request extends Span {
+  id: number; write: boolean; row: number; due: number; lane?: number
+  queued: boolean
+  /** Sent while the queue that built up behind the migration had not yet emptied. */
+  backlog: boolean
+}
 export interface Attempt extends Span { attempt: number; start: number }
 
 export interface Run {
@@ -44,6 +49,8 @@ export interface Run {
   requests: Request[]
   /** Sent and not yet finished. */
   open: number
+  /** True from the moment requests are seen behind the migration until a request next finds a free connection. */
+  backlog: boolean
   report: Attempt[]
   migration: Attempt[]
   /** For each lock sample that saw requests stuck: how many, and behind what. */
@@ -54,12 +61,14 @@ export interface Run {
 }
 
 export const SLOW = 500_000
+/** How far the drawing stays behind the newest event, so a vehicle never grows past its real end. */
+export const BEHIND = 120_000
 const SAMPLE_GAP = 80_000
 
 export function emptyRun(id = 0): Run {
   return {
     id, migrationAtMs: 1500, reportAtMs: 1000, reportSql: '', migrationSql: '', phase: 'preparing', step: '',
-    now: 0, requests: [], open: 0, report: [], migration: [], jams: [], steppedIn: [],
+    now: 0, requests: [], open: 0, backlog: false, report: [], migration: [], jams: [], steppedIn: [],
   }
 }
 
@@ -67,11 +76,16 @@ export function apply(run: Run, e: Event): void {
   if (e.t > run.now && e.type !== 'Due') run.now = e.t
   switch (e.type) {
     case 'RunStarted':
-      Object.assign(run, { settings: e.settings, migrationAtMs: e.migrationAtMs, reportAtMs: e.reportAtMs, reportSql: e.reportSql, migrationSql: e.migrationSql })
+      Object.assign(run, { id: e.run, settings: e.settings, migrationAtMs: e.migrationAtMs, reportAtMs: e.reportAtMs, reportSql: e.reportSql, migrationSql: e.migrationSql })
       break
     case 'Preparing': run.step = e.step; break
     case 'TrafficStarted': run.phase = 'running'; break
-    case 'Due': run.requests[e.id - 1] = { id: e.id, write: e.write, row: e.row, due: e.t, queued: run.open++ >= run.settings!.pool }; break
+    case 'Due': {
+      const queued = run.open++ >= run.settings!.pool
+      run.backlog &&= queued
+      run.requests[e.id - 1] = { id: e.id, write: e.write, row: e.row, due: e.t, queued, backlog: run.backlog }
+      break
+    }
     case 'Started': Object.assign(run.requests[e.id - 1], { start: e.t, lane: e.lane }); break
     case 'Finished': run.open--; Object.assign(run.requests[e.id - 1], { end: e.t, outcome: e.outcome, error: e.error }); break
     case 'JobStarted': jobs(run, e.job).push({ attempt: e.attempt, start: e.t }); break
@@ -116,7 +130,32 @@ function sample(run: Run, t: number, blocked: Record<string, string[]>) {
       if (behind[0] !== 'migration') behind = span.behind
     }
   }
-  if (stuck) run.jams.push({ t, stuck, behind })
+  if (stuck) {
+    run.jams.push({ t, stuck, behind })
+    if (behind.includes('migration')) run.backlog = true
+  }
+}
+
+/**
+ * The picture of a log at any moment. It folds the same events in the same order as the live screen does,
+ * up to the same margin past that moment, so it needs nothing but the log.
+ */
+export function replay(events: Event[]) {
+  let run = emptyRun()
+  let next = 0
+  let last = -Infinity
+  return (t: number): Run => {
+    if (t < last) [run, next] = [emptyRun(), 0]
+    last = t
+    while (next < events.length && events[next].t <= t + BEHIND) apply(run, events[next++])
+    return run
+  }
+}
+
+export function fold(events: Event[]): Run {
+  const run = emptyRun()
+  events.forEach((e) => apply(run, e))
+  return run
 }
 
 /** Where a span's stretch of lock waiting stops being drawn. A wait that ran to within a sample of the end lasted to the end. */
@@ -126,7 +165,7 @@ export function blockedUntil(span: Span, now: number): number {
 }
 
 /** From the moment it was due, whether or not it has finished. */
-export const latency = (r: Request, now: number) => (r.end ?? now) - r.due
+export const latency = (r: Request, now: number) => Math.min(r.end ?? now, now) - r.due
 
 export function counts(run: Run, now: number) {
   let waiting = 0, running = 0, stuck = 0, slow = 0, failed = 0, cancelled = 0, completed = 0, sent = 0
@@ -138,7 +177,7 @@ export function counts(run: Run, now: number) {
       if (r.queued && (r.start === undefined || r.start > now)) waiting++
       else {
         running++
-        if (r.blockedTo !== undefined && now - r.blockedTo <= SAMPLE_GAP) stuck++
+        if (r.blockedFrom !== undefined && r.blockedFrom <= now && now - r.blockedTo! <= SAMPLE_GAP) stuck++
       }
     } else if (r.outcome === 'FAILED') failed++
     else if (r.outcome === 'CANCELLED') cancelled++
@@ -178,27 +217,62 @@ export interface Story {
 const cancelledByUser = (run: Run) => run.steppedIn.includes('cancelled the migration')
 
 /** True once no further attempt is coming. */
-export function migrationOver(run: Run): boolean {
-  const last = run.migration.at(-1)
-  if (!last?.outcome) return false
+export function migrationOver(run: Run, now = Infinity): boolean {
+  const last = run.migration.filter((a) => a.start <= now).at(-1)
+  if (!last?.outcome || last.end! > now) return false
   if (last.outcome !== 'LOCK_TIMEOUT') return true
   return cancelledByUser(run) || last.attempt > run.settings!.retries
 }
 
+/** The jam in the lock samples during a request's wait for a connection, the fullest one. */
+function jamWhileQueued(run: Run, r: Request, now: number) {
+  return run.jams.filter((j) => j.t >= r.due && j.t <= (r.start ?? now)).sort((a, b) => b.stuck - a.stuck)[0]
+}
+
+/**
+ * How the migration held a request up, if it did: by its lock, or through the pool, whose connections were all
+ * with requests behind it. Anything else is not the migration's doing.
+ */
+export function cause(run: Run, r: Request, now: number): 'lock' | 'pool' | undefined {
+  if (r.behind?.includes('migration')) return 'lock'
+  if (r.queued && (r.backlog || jamWhileQueued(run, r, now)?.behind.includes('migration'))) return 'pool'
+}
+
+/** How a run ended, in the numbers that can be compared. */
+export function outcome(run: Run) {
+  const c = counts(run, run.now)
+  const last = run.migration.at(-1)
+  const cancelled = !!last && (last.outcome === 'CANCELLED' || cancelledByUser(run)) && last.outcome !== 'COMPLETED'
+  const slowRequests = run.requests.filter((r) => r && latency(r, run.now) > SLOW)
+  return {
+    ...c,
+    slowestTime: c.slowest ? latency(c.slowest, run.now) : 0,
+    held: slowRequests.filter((r) => cause(run, r, run.now)).length,
+    cancelledMigration: cancelled,
+    gaveUp: last?.outcome === 'LOCK_TIMEOUT' && !cancelled,
+  }
+}
+
+const slowLine = (slow: number, sent: number) => slow
+  ? `${number(slow)} of ${number(sent)} requests took more than half a second`
+  : `none of ${number(sent)} requests took more than half a second`
+
+const sentence = (text: string) => `${text[0].toUpperCase()}${text.slice(1)}.`
+
 /** What is happening, in words a person who has never heard of a lock queue can follow. */
 export function narrate(run: Run, now: number): Story {
   if (run.phase === 'preparing') return { tone: 'calm', text: run.step ? `${run.step}.` : 'Getting ready.' }
+  if (run.phase === 'ended' && now >= run.now) return verdict(run)
   const c = counts(run, now)
-  const report = run.report.at(-1)
-  const migration = run.migration.at(-1)
+  // the log in hand runs a little past `now`, so nothing that begins or ends later may be read
+  const report = run.report.filter((a) => a.start <= now).at(-1)
+  const migration = run.migration.filter((a) => a.start <= now).at(-1)
   const running = (a?: Attempt) => !!a && a.start <= now && (a.end === undefined || a.end > now)
   const slowest = c.slowest ? latency(c.slowest, now) : 0
 
-  if (run.phase === 'ended' && now >= run.now) return verdict(run, c, slowest)
-
-  const detail = `${number(c.stuck)} stuck in Postgres, ${number(c.waiting)} waiting for a connection` +
-    (slowest > SLOW ? `, the longest for ${duration(slowest)} so far.` : '.')
-  if (running(migration) && migration!.behind?.includes('report') && running(report)) {
+  const detail = `At this moment ${number(c.stuck)} are stuck in Postgres and ${number(c.waiting)} are waiting for a connection` +
+    (slowest > SLOW ? `; the longest has waited ${duration(slowest)}.` : '.')
+  if (running(migration) && migration!.blockedFrom! <= now && migration!.behind!.includes('report') && running(report)) {
     return {
       tone: 'jam',
       text: c.stuck
@@ -208,69 +282,118 @@ export function narrate(run: Run, now: number): Story {
     }
   }
   if (migration?.outcome === 'LOCK_TIMEOUT' && !running(migration)) {
-    const next = migrationOver(run) ? 'It will not try again.' : 'It will try again.'
+    const next = migrationOver(run, now) ? 'It will not try again, so the column is not added.' : 'It will try again.'
     return { tone: 'calm', text: `The migration stopped waiting after ${run.settings!.lockTimeoutMs} ms so that traffic could pass. ${next}`, detail }
   }
-  if (c.waiting > run.settings!.pool) {
-    return { tone: 'jam', text: 'The road is open again and the queue is draining.', detail }
-  }
+  if (c.waiting > run.settings!.pool) return { tone: 'jam', text: 'The road is open again and the queue is draining.', detail }
   if (running(report) && !migration) return { tone: 'calm', text: 'A report is reading the whole table. Traffic drives past it.', detail }
-  if (migration?.outcome === 'COMPLETED') return { tone: 'calm', text: 'The migration is done. Traffic is flowing.', detail }
+  if (!running(migration) && migration?.outcome === 'COMPLETED') return { tone: 'calm', text: 'The migration is done. Traffic is flowing.', detail }
   return { tone: 'calm', text: `${run.settings!.rate} requests a second are arriving.`, detail }
 }
 
-function verdict(run: Run, c: ReturnType<typeof counts>, slowest: number): Story {
+function verdict(run: Run): Story {
   if (run.status === 'FAILED') return { tone: 'jam', text: 'The run failed.', detail: run.message ?? undefined }
-  const parts: string[] = []
+  const o = outcome(run)
+  const first = run.migration[0]
   const last = run.migration.at(-1)
-  if (last?.outcome === 'COMPLETED') {
-    // the lock was granted some time after the last sample that saw it waiting, so this is an upper bound
-    const held = last.end! - (last.blockedTo ?? last.start)
-    const waited = last.blockedFrom === undefined ? '' : `, after waiting ${duration(last.blockedTo! - last.start)} for the table`
-    const first = run.migration[0]
-    const tries = run.migration.length === 1 ? '' : ` on try ${run.migration.length}, ${duration(last.end! - first.start)} after the first began`
-    parts.push(`The migration finished in under ${duration(Math.max(held, 1000))}${waited}${tries}.`)
-  } else if (last?.outcome === 'CANCELLED' || (last && cancelledByUser(run))) parts.push('The migration was cancelled, so the column was not added.')
-  else if (last?.outcome === 'LOCK_TIMEOUT') parts.push(`The migration gave up after ${run.migration.length} tries, so the column was not added.`)
-  if (c.failed) parts.push(`${number(c.failed)} requests failed.`)
-  if (c.cancelled) parts.push(`${number(c.cancelled)} requests were cancelled.`)
-  if (run.steppedIn.length) parts.push(`You stepped in: you ${run.steppedIn.join(', then ')}.`)
-  const text = c.slow
-    ? `${number(c.slow)} of ${number(c.sent)} requests took more than half a second. The slowest took ${duration(slowest)}.`
-    : `No request took more than half a second. The slowest of ${number(c.sent)} took ${duration(slowest)}.`
-  return { tone: c.slow ? 'jam' : 'over', text, detail: parts.join(' ') }
+  // the lock was granted some time after the last sample that saw it waiting, so this is an upper bound
+  const ran = last?.outcome === 'COMPLETED' ? duration(Math.max(last.end! - (last.blockedTo ?? last.start), 1000)) : ''
+  const stepped = run.steppedIn.length > 0
+  const parts: string[] = []
+  let text = sentence(slowLine(o.slow, o.sent))
+  if (o.gaveUp) {
+    text = `The migration gave up after ${run.migration.length} ${run.migration.length === 1 ? 'try' : 'tries'}, so the column was not added. ${text}`
+  } else if (ran && o.held && !stepped) {
+    text = `A migration that ran for under ${ran} made ${number(o.held)} of ${number(o.sent)} requests take more than half a second.`
+  } else if (ran && !o.slow && run.migration.length > 1) {
+    text = `${text} The migration got in on try ${run.migration.length}.`
+  }
+  parts.push(`The slowest took ${duration(o.slowestTime)}.`)
+  if (ran) {
+    if (last!.blockedFrom !== undefined && run.migration.length === 1) {
+      parts.push(`The migration waited ${duration(last!.blockedTo! - last!.start)} for the table first.`)
+    }
+    if (run.migration.length > 1) parts.push(`It got in ${duration(last!.end! - first.start)} after its first try.`)
+    if (!(o.held && !stepped)) parts.push(`It ran for under ${ran}.`)
+  }
+  if (o.held && o.slow > o.held) parts.push(`${number(o.slow - o.held)} more were slow for reasons no lock explains.`)
+  if (o.cancelledMigration) parts.push('The migration was cancelled, so the column was not added.')
+  if (o.failed) parts.push(`${number(o.failed)} requests failed.`)
+  if (o.cancelled) parts.push(`${number(o.cancelled)} requests were cancelled.`)
+  if (stepped) parts.push(`You stepped in: you ${run.steppedIn.join(', then ')}.`)
+  return { tone: o.slow || o.gaveUp ? 'jam' : 'over', text, detail: parts.join(' ') }
+}
+
+/** Why two finished runs cannot be set against each other, or undefined if they can. */
+export function notComparable(a: Run, b: Run): string | undefined {
+  if (a.status !== 'DONE' || b.status !== 'DONE') return 'one of them did not run to the end'
+  if (a.steppedIn.length || b.steppedIn.length) return 'you stepped in during one of them'
+  const same = a.requests.length === b.requests.length && a.requests.every((r, i) => {
+    const other = b.requests[i]
+    return r.due === other.due && r.write === other.write && r.row === other.row
+  })
+  if (!same) return 'they were not sent the same traffic'
+}
+
+/** What to call a run when it stands beside another. */
+export function title(run: Run, other: Run): string {
+  const variant = run.settings!.variant
+  if (variant === 'BOTH') return other.settings?.variant === 'BOTH_LOCK_TIMEOUT' ? 'Without lock_timeout' : 'Both'
+  return { BOTH_LOCK_TIMEOUT: 'With lock_timeout', REPORT_ONLY: 'Report only', MIGRATION_ONLY: 'Migration only' }[variant]
+}
+
+/** Two finished runs of the same traffic, one sentence each. */
+export function compare(before: Run, after: Run): Story {
+  const why = notComparable(before, after)
+  if (why) return { tone: 'calm', text: `These two runs cannot be compared: ${why}.` }
+  const [a, b] = [outcome(before), outcome(after)]
+  const line = (run: Run, o: typeof a, other: Run) =>
+    `${title(run, other)}: ${slowLine(o.slow, o.sent)}${o.gaveUp ? ', and the migration gave up' : ''}.`
+  return {
+    tone: a.gaveUp || b.gaveUp ? 'jam' : 'over',
+    text: `${line(before, a, after)} ${line(after, b, before)}`,
+    detail: `The same ${number(a.sent)} requests, one run after the other. Slowest: ${duration(a.slowestTime)} and ${duration(b.slowestTime)}.`,
+  }
 }
 
 /** One request, and what was holding it, in plain words. */
 export function explain(run: Run, r: Request, now: number): string {
   const live = r.end === undefined || r.end > now
   const what = `Request ${r.id}, ${r.write ? 'updating' : 'reading'} order ${r.row}`
-  const head = live ? `${what}, has been going for ${duration(latency(r, now))}.`
-    : `${what}, took ${duration(latency(r, now))}${r.outcome === 'COMPLETED' ? '' : ` and ${r.outcome === 'FAILED' ? 'failed' : 'was cancelled'}`}.`
-  const parts = [head]
-  const queued = r.queued ? (r.start ?? r.end ?? now) - r.due : 0
-  if (queued > 50_000) {
-    const stillQueued = live && r.start === undefined
-    const jam = run.jams.filter((j) => j.t >= r.due && j.t <= (r.start ?? now)).sort((a, b) => b.stuck - a.stuck)[0]
-    const why = jam && jam.stuck >= run.settings!.pool * 0.8
-      ? ` because ${jam.stuck} of the ${run.settings!.pool} connections were held by requests stuck behind ${behindPhrase(jam.behind, false)}`
-      : jam ? '' : ' (no lock sample shows why)'
-    parts.push(`It ${stillQueued ? 'is still waiting' : `waited ${duration(queued)}`} for a free connection${why}.`)
+  const total = latency(r, now)
+  const parts = [live ? `${what}, has been going for ${duration(total)}.`
+    : `${what}, took ${duration(total)}${r.outcome === 'COMPLETED' ? '' : ` and ${r.outcome === 'FAILED' ? 'failed' : 'was cancelled'}`}.`]
+  const queued = r.queued ? Math.min(r.start ?? r.end ?? now, now) - r.due : 0
+  const waited = queued > 50_000
+  if (waited) {
+    const jam = jamWhileQueued(run, r, now)
+    const pool = run.settings!.pool
+    const why = jam && jam.stuck >= pool * 0.8
+      ? `, because ${jam.stuck >= pool ? `all ${pool}` : `${jam.stuck} of the ${pool}`} connections were held by requests stuck behind ${behindPhrase(jam.behind, false)}`
+      : cause(run, r, now) ? ', behind the queue that built up while the migration held everyone else'
+      : '; no lock explains it'
+    const share = live && r.start === undefined ? 'All of that has been' : queued > total * 0.9 ? 'Nearly all of that was' : `${duration(queued)} of that was`
+    parts.push(`${share} waiting for a free connection${why}.`)
   }
-  if (r.blockedFrom !== undefined) {
+  if (r.blockedFrom !== undefined && r.blockedFrom <= now) {
     const stillStuck = live && now - r.blockedTo! <= SAMPLE_GAP
-    parts.push(`${queued > 50_000 ? 'Then it' : 'It'} ${stillStuck ? 'is stuck' : 'was stuck'} in Postgres behind ${behindPhrase(r.behind!, stillStuck)}.`)
-  } else if (queued <= 50_000 && !live && latency(r, now) <= SLOW) parts.push('It was never seen waiting for a lock.')
-  if (r.error) parts.push(r.error)
+    parts.push(`${waited ? 'Then it' : 'It'} ${stillStuck ? 'is stuck' : 'was stuck'} in Postgres behind ${behindPhrase(r.behind!, stillStuck)}.`)
+  } else if (r.start !== undefined && r.start <= now) {
+    const held = Math.min(r.end ?? now, now) - r.start
+    if (held > SAMPLE_GAP) parts.push(`It ${live ? 'has spent' : 'spent'} ${duration(held)} on its connection and was never seen waiting for a lock, so no lock explains that time.`)
+    else if (held > 40_000) parts.push(`It spent ${duration(held)} on its connection, too short for the lock samples to be sure why.`)
+    else if (!waited && !live) parts.push('It was never seen waiting for a lock.')
+  }
+  if (r.error && !live) parts.push(r.error)
   return parts.join(' ')
 }
 
 export function explainMigration(run: Run, now: number): string {
-  const last = run.migration.at(-1)
+  const last = run.migration.filter((m) => m.start <= now).at(-1)
   if (!last) return 'The migration has not started yet.'
   const tries = run.migration.length > 1 ? ` This was try ${last.attempt}.` : ''
-  if (last.end === undefined) {
-    return last.blockedFrom === undefined ? `The migration is running.${tries}`
+  if (last.end === undefined || last.end > now) {
+    return !(last.blockedFrom! <= now) ? `The migration is running.${tries}`
       : `The migration has waited ${duration(now - last.start)} for ${behindPhrase(last.behind!, true)}.${tries}`
   }
   const waited = last.blockedFrom === undefined ? 'It was never seen waiting.'

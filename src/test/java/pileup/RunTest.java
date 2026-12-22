@@ -1,6 +1,7 @@
 package pileup;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Connection;
@@ -13,6 +14,7 @@ import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.springframework.web.server.ResponseStatusException;
 import pileup.Event.Job;
 import pileup.Event.Outcome;
 import pileup.Event.Status;
@@ -128,6 +130,47 @@ class RunTest {
     }
 
     @Test
+    void aCancelThatArrivesAsTheMigrationStartsStillStopsIt() throws Exception {
+        var run = new Run(DATABASE, quick(Variant.BOTH));
+        var thread = Thread.ofPlatform().start(run::execute);
+        await(run, e -> e instanceof Event.JobStarted s && s.job() == Job.MIGRATION);
+        assertTrue(run.cancelMigration());
+        thread.join();
+
+        assertNothingAfterTheCancel(run.log().from(0));
+    }
+
+    @Test
+    void noRetryStartsAfterTheMigrationIsCancelled() throws Exception {
+        // cancelled in the pause after the first try, and again just as the second one starts
+        Predicate<Event> gaveUp = e -> e instanceof Event.JobEnded j && j.outcome() == Outcome.LOCK_TIMEOUT;
+        Predicate<Event> retrying = e -> e instanceof Event.JobStarted s && s.job() == Job.MIGRATION && s.attempt() == 2;
+        for (var moment : List.of(gaveUp, retrying)) {
+            var run = new Run(DATABASE, new Settings(Variant.BOTH_LOCK_TIMEOUT, 7, 100, 10, 4, 100, 6, true));
+            var thread = Thread.ofPlatform().start(run::execute);
+            await(run, moment);
+            assertTrue(run.cancelMigration());
+            thread.join();
+
+            assertNothingAfterTheCancel(run.log().from(0));
+        }
+    }
+
+    @Test
+    void finishedRunsAreKeptWithTheirResult() throws Exception {
+        var api = new Api(DATABASE);
+        var start = new Api.Start(Variant.BOTH, 7L, 200, 10, 2, null, null, null);
+        long first = api.start(start).getBody().get("run");
+        while (api.runs().isEmpty()) Thread.sleep(100);
+
+        var kept = api.runs().getFirst();
+        assertEquals(first, kept.run());
+        assertEquals(slow(api.log(first)), kept.slow());
+        assertEquals(of(api.log(first), Event.Due.class).size(), kept.sent());
+        assertThrows(ResponseStatusException.class, () -> api.log(1L));
+    }
+
+    @Test
     void theNextRunStartsCleanAfterACrashedOne() throws Exception {
         finishedRun(quick(Variant.MIGRATION_ONLY));
         assertTrue(hasNoteColumn());
@@ -145,6 +188,18 @@ class RunTest {
     void theSeedFixesTheTraffic() {
         assertEquals(Traffic.plan(3, 400, 6), Traffic.plan(3, 400, 6));
         assertTrue(Math.abs(Traffic.plan(3, 400, 60).size() - 24_000) < 700);
+    }
+
+    private static void assertNothingAfterTheCancel(List<Event> log) throws SQLException {
+        var cancel = log.indexOf(of(log, Event.SteppedIn.class).getFirst());
+        assertTrue(log.subList(cancel, log.size()).stream()
+                .noneMatch(e -> e instanceof Event.JobStarted s && s.job() == Job.MIGRATION));
+        assertEquals(false, hasNoteColumn());
+        assertEveryRequestEndedOnce(log);
+    }
+
+    private static void await(Run run, Predicate<Event> wanted) throws InterruptedException {
+        while (run.log().from(0).stream().noneMatch(wanted)) Thread.sleep(1);
     }
 
     private static boolean hasNoteColumn() throws SQLException {
