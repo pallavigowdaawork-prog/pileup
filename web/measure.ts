@@ -10,8 +10,8 @@ import {
   type Scenario,
   type Variant,
 } from './src/model.ts'
+import { once } from './once.ts'
 
-const api = 'http://127.0.0.1:8106/api'
 const rounds = Number(process.argv[2] ?? 5)
 // every scenario: the migration alone, plain with the report, and the safer way where there is one
 const cases: { scenario: Scenario; variant: Variant; lockTimeoutMs?: number; sampling?: boolean }[] = [
@@ -27,23 +27,6 @@ cases.push(
   { scenario: 'ADD_COLUMN', variant: 'REPORT_ONLY', sampling: false },
   { scenario: 'ADD_COLUMN', variant: 'BOTH', sampling: false },
 )
-
-async function once(settings: (typeof cases)[number]) {
-  const started = await fetch(`${api}/runs`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(settings),
-  })
-  if (!started.ok) throw new Error(await started.text())
-  const { run } = await started.json()
-  // wait out the run before asking for its log, so that asking does not slow it down
-  await new Promise((done) => setTimeout(done, 9000))
-  for (;;) {
-    const events: Event[] = await (await fetch(`${api}/runs/${run}/log`)).json()
-    if (events.at(-1)?.type === 'RunEnded') return figures(events)
-    await new Promise((done) => setTimeout(done, 1000))
-  }
-}
 
 function figures(events: Event[]) {
   const run: Run = emptyRun()
@@ -76,7 +59,7 @@ function figures(events: Event[]) {
 const results = cases.map(() => [] as ReturnType<typeof figures>[])
 // round by round, so that a slow spell on the machine does not land on one variant
 for (let round = 0; round < rounds; round++) {
-  for (const [i, settings] of cases.entries()) results[i].push(await once(settings))
+  for (const [i, settings] of cases.entries()) results[i].push(figures((await once(settings)).events))
   console.error(`round ${round + 1} of ${rounds} done`)
 }
 for (const [i, settings] of cases.entries()) {

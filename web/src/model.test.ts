@@ -491,6 +491,8 @@ test('a migration that got in on a later try says which, and how long it took fr
   )
   assert.match(headline(run), /got in on try 2\./)
   assert.match(compare(run, run).detail!, /start to finish: 1\.2 s/)
+  // nothing slow on either side: the slowest request is what tells them apart
+  assert.match(compare(run, run).text, /the slowest request took 1 ms\./)
   assert.equal(
     migrationOver(
       ran(

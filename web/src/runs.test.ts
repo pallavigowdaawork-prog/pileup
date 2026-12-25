@@ -45,6 +45,14 @@ test('a finished run plays forwards at the speed it happened, and stops at its e
   assert.equal(playback.playing, false)
 })
 
+test('a clock started while nothing is loaded yet keeps going', () => {
+  const nothing = { final: fold([]), at: replay([]) }
+  playback.play(0, Infinity)
+  assert.equal(frame([nothing]).at, 0)
+  assert.equal(playback.playing, true)
+  playback.seek(undefined)
+})
+
 test('the live picture stays a margin behind, and a run the server no longer has is not kept running', () => {
   let stream!: { onmessage: (m: { data: string }) => void }
   globalThis.EventSource = class {
