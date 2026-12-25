@@ -4,7 +4,9 @@ A migration that takes milliseconds can stall an application for seconds. `alter
 
 Command-line tools that rehearse a migration under load already exist, [imrkale1/pg-rehearse](https://github.com/imrkale1/pg-rehearse) and [Bishu00102/migration-rehearsal](https://github.com/Bishu00102/migration-rehearsal). pileup is about the picture.
 
-> **Status, 22 Dec 2026: early version.** The four planned scenarios work: live, played back, and two runs side by side. Next: a static page that plays recorded runs.
+**[Watch recorded runs](https://pallavigowdaawork-prog.github.io/pileup/)**, no setup: each is one real run, played from its log. To send your own traffic and step in while it is stuck, run it yourself.
+
+> **Status, 25 Dec 2026: early version.** The four planned scenarios work: live, played back, and two runs side by side. Next: a second independent test and fresh figures.
 
 ![The same traffic twice. Without lock_timeout the road fills behind the barrier and a queue builds; with it, the barrier drops briefly six times and traffic keeps moving](docs/side-by-side.png)
 
@@ -39,6 +41,8 @@ docker compose up -d --wait db
 sh mvnw test                     # engine, against the compose Postgres, in databases of its own
 cd web && npm ci && npm test     # the picture, the sentences, playback and comparison, from hand-written logs
 ```
+
+The public page is the same screen built with `npm run build:recorded`: it reads the logs in `web/recordings` instead of the server. With the app running, `node record.ts` records them again; it refuses a run that something else disturbed.
 
 Run the engine tests with the app idle or stopped: they time things too.
 

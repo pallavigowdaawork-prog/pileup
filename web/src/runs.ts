@@ -12,6 +12,7 @@ import {
   type Run,
   type Settings,
 } from './model.ts'
+import { RECORDED } from './recorded.ts'
 
 /** A run that can be drawn at any moment, from its events alone. */
 export interface Source {
@@ -25,8 +26,12 @@ export interface Moment {
 }
 
 export async function call(path: string, body?: object) {
+  // the page of recorded runs has files where the app has its API: `/runs` and `/runs/N/log`
+  const address = RECORDED
+    ? `${import.meta.env.BASE_URL}${path === '/runs' ? 'index' : path.split('/')[2]}.json`
+    : `/api${path}`
   const response = await fetch(
-    `/api${path}`,
+    address,
     body && { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) },
   )
   const text = await response.text()
@@ -66,6 +71,19 @@ export function follow(lost: (yes: boolean) => void): () => void {
   stream.onopen = () => lost(false)
   stream.onerror = () => lost(true)
   return () => stream.close()
+}
+
+const recordings = new Map<number, Promise<Source>>()
+
+/** A recorded run, fetched once; a failed fetch is forgotten, so that it can be tried again. */
+export function recording(id: number): Promise<Source> {
+  let source = recordings.get(id)
+  if (!source) {
+    source = call(`/runs/${id}/log`).then((events: Event[]) => ({ final: fold(events), at: replay(events) }))
+    source.catch(() => recordings.delete(id))
+    recordings.set(id, source)
+  }
+  return source
 }
 
 /** A finished run fetched from the server, or 'gone' if it is no longer kept. */
@@ -140,6 +158,8 @@ function liveTime() {
 }
 
 function recordedTime(end: number) {
+  // nothing is loaded yet: a clock that has just been started must not be taken to have run out
+  if (!end) return 0
   if (!playback.playing) return Math.min(playback.t ?? end, end)
   const t = (playback.t ?? 0) + (performance.now() - playback.since) * 1000
   if (t < end) return t

@@ -689,13 +689,18 @@ export function compare(before: Run, after: Run): Story {
   const why = notComparable(before, after)
   if (why) return { tone: 'calm', text: `These two runs cannot be compared: ${why}.` }
   const [a, b] = [outcome(before), outcome(after)]
+  // with nothing slow on either side, the slowest request is the only difference there is
+  const dull = !a.slow && !b.slow
   const line = (run: Run, o: typeof a, other: Run) =>
-    `${title(run, other)}: ${slowLine(o.slow, o.sent)}${o.gaveUp ? ', and the migration gave up' : ''}.`
+    `${title(run, other)}: ${dull ? `the slowest request took ${duration(o.slowestTime)}` : slowLine(o.slow, o.sent)}${o.gaveUp ? ', and the migration gave up' : ''}.`
   return {
     tone: a.gaveUp || b.gaveUp ? 'jam' : 'over',
     text: `${line(before, a, after)} ${line(after, b, before)}`,
     detail:
-      `The same ${number(a.sent)} requests, one run after the other. Slowest: ${duration(a.slowestTime)} and ${duration(b.slowestTime)}.` +
+      `The same ${number(a.sent)} requests, one run after the other. ` +
+      (dull
+        ? 'None took more than half a second.'
+        : `Slowest: ${duration(a.slowestTime)} and ${duration(b.slowestTime)}.`) +
       (a.others.length || b.others.length
         ? ` Not all of that is the migration's doing: ${number(a.others.length)} and ${number(b.others.length)} of the slow ones were not mainly its doing.`
         : '') +
