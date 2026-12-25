@@ -537,7 +537,7 @@ test('when Postgres stops answering the sign says so, not that nothing is stuck'
     ...samples(40_000, 200_000),
     { type: 'Due', t: 2_000_000, id: 1, write: false, row: 1, sent: 2_000_000 },
   ])
-  assert.match(headline(run), /no answer is coming/)
+  assert.match(headline(run), /^No answer is coming/)
 })
 
 test('two runs that differ in lock_timeout or pool size say so', () => {
@@ -668,7 +668,7 @@ test('a stopped Postgres, where requests fail at once, is not reported as a quie
       ] as Event[],
   )
   const run = fold([log[0], log[1], ...samples(40_000, 200_000), ...failed])
-  assert.match(headline(run), /no answer is coming/)
+  assert.match(headline(run), /^No answer is coming/)
   assert.match(narrate(run, run.now).detail!, /2 have failed/)
 })
 
@@ -692,4 +692,77 @@ test('the queue draining after the migration is known for what it is, also when 
   run.ours = [{ from: 0, to: 1_700_000 }]
   assert.match(narrate(run, 1_650_000).text, /queue is draining/)
   assert.match(narrate(run, 1_750_000).text, /nothing seen says why/)
+})
+
+/** The migration from 1.5 s to 4 s, seen waiting until a silence, and what the samples saw after it. */
+const silenced = (after: Event[], before = samples(1_520_000, 2_000_000, { migration: ['report'] })) =>
+  ran({}, ...job(1_500_000, 4_000_000), ...samples(40_000, 1_480_000), ...before, ...after)
+const detail = (run: Run) => narrate(run, run.now).detail!
+
+test('a migration seen waiting on both sides of a silence waited through it', () => {
+  const run = silenced([
+    ...samples(3_500_000, 3_960_000, { migration: ['report'] }),
+    ...samples(4_000_000, 4_200_000),
+  ])
+  assert.match(detail(run), /The migration waited 2\.4 s for the table/)
+})
+
+test('a silence that nothing can fill is not counted either way: the wait is at least what was seen', () => {
+  const after = silenced(samples(3_500_000, 4_200_000))
+  assert.match(detail(after), /waited at least 480 ms for the table/)
+  const before = silenced(
+    [...samples(3_500_000, 3_960_000, { migration: ['report'] }), ...samples(4_000_000, 4_200_000)],
+    [],
+  )
+  assert.match(detail(before), /waited at least 440 ms for the table/)
+})
+
+test('a silence is not put down to Postgres, since the page cannot tell it from the app', () => {
+  const run = fold([log[0], log[1], ...samples(40_000, 200_000)])
+  run.now = 2_000_000
+  run.phase = 'running'
+  assert.equal(narrate(run, run.now).text, 'No answer is coming.')
+})
+
+/** A report and a migration, and how each ended. */
+const ended = (which: 'REPORT' | 'MIGRATION', outcome: 'FAILED' | 'CANCELLED', error: string): Event[] => [
+  { type: 'JobStarted', t: 1_500_000, job: which, attempt: 1 },
+  { type: 'JobEnded', t: 2_000_000, job: which, attempt: 1, outcome, error },
+]
+const killed = 'FATAL: terminating connection due to administrator command\n  Where: somewhere'
+
+test('a migration that failed, or was cancelled from outside, is said to have, with the change not made', () => {
+  const failed = ran({}, ...ended('MIGRATION', 'FAILED', killed), ...request(1, 100_000, 100_000, 101_000))
+  assert.match(headline(failed), /^The migration failed, so the change was not made\. None of 1 requests/)
+  assert.match(detail(failed), /Postgres said: terminating connection due to administrator command\./)
+  assert.doesNotMatch(detail(failed), /somewhere/)
+  assert.equal(narrate(failed, failed.now).tone, 'jam')
+  assert.match(compare(failed, failed).text, /and the migration failed\./)
+  const cancelled = ran(
+    {},
+    ...ended('MIGRATION', 'CANCELLED', 'ERROR: canceling statement due to user request'),
+    ...request(1, 100_000, 100_000, 101_000),
+  )
+  assert.match(
+    headline(cancelled),
+    /^The migration was cancelled from outside the app, so the change was not made\./,
+  )
+  assert.doesNotMatch(detail(cancelled), /change was not made/)
+})
+
+test('a report that was killed is said to have failed', () => {
+  const run = ran({}, ...ended('REPORT', 'FAILED', killed), ...request(1, 100_000, 100_000, 101_000))
+  assert.match(headline(run), /^The report failed\./)
+  assert.match(detail(run), /Postgres said: terminating connection/)
+  assert.match(compare(run, run).text, /and the report failed\./)
+})
+
+test('the verdict names a session from outside that the migration was seen waiting for', () => {
+  // behind the report as well, which is the blocker the rest of the page follows
+  const run = silenced(
+    [...samples(2_040_000, 4_200_000)],
+    samples(1_520_000, 2_000_000, { migration: ['report', 'outside'] }),
+  )
+  assert.match(detail(run), /seen waiting for a session from outside this run/)
+  assert.doesNotMatch(detail(silenced(samples(2_040_000, 4_200_000))), /outside/)
 })

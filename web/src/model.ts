@@ -148,6 +148,8 @@ export interface Run {
   /** For each lock sample that saw requests stuck: how many, and behind what. */
   jams: { t: number; stuck: number; behind: string[] }[]
   steppedIn: string[]
+  /** Set once the migration was seen waiting for a session from outside this run. */
+  outsider?: boolean
   status?: 'DONE' | 'STOPPED' | 'FAILED'
   message?: string | null
 }
@@ -262,6 +264,9 @@ function endOurs(run: Run, at: number) {
 }
 
 function sample(run: Run, t: number, took: number, blocked: Record<string, string[]>) {
+  const previous = run.sampled
+  if (blocked.migration?.includes('outside') || chain('migration', blocked).includes('outside'))
+    run.outsider = true
   // `t` is the middle of the query, so one that hung is seen in how long it took
   if (t + took / 2 - run.sampled > STALL) {
     run.stalls.push({ from: run.sampled, to: t + took / 2 })
@@ -283,7 +288,8 @@ function sample(run: Run, t: number, took: number, blocked: Record<string, strin
     const now = chain(who, blocked)
     const waits = (span.waits ??= [])
     const last = waits.at(-1)
-    const joined = !!last && t - last.to <= SAMPLE_GAP
+    // a migration seen waiting on both sides of a silence is taken to have waited all through it
+    const joined = !!last && (t - last.to <= SAMPLE_GAP || (who === 'migration' && last.to === previous))
     if (joined && String(last.behind) === String(now)) last.to = t
     else waits.push({ from: joined ? last.to : t, to: t, behind: now })
     if (who.startsWith('r') && who !== 'report') {
@@ -475,6 +481,21 @@ function otherReason(run: Run, others: Request[]): string {
   return 'cause unknown'
 }
 
+/** A job that neither finished nor gave up, and that nobody here cancelled: what became of it. */
+function mishap(run: Run, job: 'report' | 'migration') {
+  const last = run[job].at(-1)
+  const ours = run.steppedIn.includes(`cancelled the ${job}`) || run.steppedIn.includes('stopped the run')
+  const how =
+    last?.outcome === 'FAILED'
+      ? 'failed'
+      : last?.outcome === 'CANCELLED' && !ours
+        ? 'was cancelled from outside the app'
+        : undefined
+  // the first line of what Postgres said, without its severity
+  const error = last?.error?.split('\n')[0].replace(/^[A-Z]+: /, '')
+  return how ? { job, how, error } : undefined
+}
+
 /** How a run ended, in the numbers that can be compared. */
 export function outcome(run: Run) {
   const c = counts(run, run.now)
@@ -488,6 +509,8 @@ export function outcome(run: Run) {
     held: slowRequests.filter((r) => cause(run, r, run.now)).length,
     others: slowRequests.filter((r) => !cause(run, r, run.now)),
     cancelledMigration: cancelled,
+    reportMishap: mishap(run, 'report'),
+    migrationMishap: mishap(run, 'migration'),
     gaveUp: last?.outcome === 'LOCK_TIMEOUT' && !cancelled,
     /** Requests seen waiting behind the migration, slow or not. */
     touched: run.requests.filter((r) => r && (({ lock, pool }) => lock + pool > 0)(blame(run, r, run.now)))
@@ -521,7 +544,7 @@ export function narrate(run: Run, now: number): Story {
   if (run.settings!.sampling && now - run.heard > SILENT) {
     return {
       tone: 'jam',
-      text: 'Postgres is not answering: no answer is coming.',
+      text: 'No answer is coming.',
       detail: `Nothing for ${duration(now - run.heard)}. ${number(c.waiting + c.running)} requests are waiting, ${number(c.failed)} have failed.`,
     }
   }
@@ -570,7 +593,8 @@ export function narrate(run: Run, now: number): Story {
   if (live && stuckBehind('migration')) return jam(words.holds)
   if (c.waiting > run.settings!.pool) {
     return jam(
-      (run.ours.at(-1)?.to ?? 0) > now
+      // the log in hand runs ahead: only a queue that has formed by now, with the migration gone
+      !live && run.ours.some((o) => o.from <= now && o.to > now)
         ? 'The road is open again and the queue is draining.'
         : 'Requests are queueing for a connection, and nothing seen says why.',
     )
@@ -591,12 +615,18 @@ function verdict(run: Run): Story {
   const last = run.migration.at(-1)
   // what is left of the last try once the waits the samples saw are taken out, so an upper bound
   const waits = last?.waits ?? []
+  const seen = waits.reduce((sum, w) => sum + w.to - w.from, 0)
+  // a silence with no sighting on both sides of it: it may have been waiting then, or running
+  const blind =
+    !!waits.length &&
+    run.stalls.some(
+      (s) =>
+        overlap(last!.start, waits[0].from, [s]) > STALL ||
+        overlap(waits.at(-1)!.to, last!.end ?? run.now, [s]) > STALL,
+    )
   const worked =
     last?.outcome === 'COMPLETED'
-      ? Math.max(
-          last.end! - (waits[0]?.from ?? last.start) - waits.reduce((sum, w) => sum + w.to - w.from, 0),
-          1000,
-        )
+      ? Math.max(last.end! - (blind ? last.start : (waits[0]?.from ?? last.start)) - seen, 1000)
       : 0
   const ran = worked ? duration(worked) : ''
   const stepped = run.steppedIn.length > 0
@@ -622,23 +652,34 @@ function verdict(run: Run): Story {
     if (!o.touched) parts.push('No request was seen waiting behind it.')
   } else if (ran) {
     if (waits.length && run.migration.length === 1)
-      parts.push(`The migration waited ${duration(last!.end! - last!.start - worked)} for the table.`)
+      parts.push(
+        `The migration waited ${blind ? 'at least ' : ''}${duration(blind ? seen : last!.end! - last!.start - worked)} for the table.`,
+      )
     if (run.migration.length > 1)
       parts.push(`It got in ${duration(last!.end! - first.start)} after its first try.`)
     if (!text.includes('ran for under')) parts.push(`It ran for under ${ran}.`)
   }
+  if (run.outsider) parts.push('The migration was seen waiting for a session from outside this run.')
   if (!o.slow && o.touched)
     parts.push(`${number(o.touched)} requests waited behind the migration, none for more than half a second.`)
   if (why && !said)
     parts.push(`${number(o.others.length)} of the slow ones were not mainly the migration's doing (${why}).`)
-  if (o.cancelledMigration) parts.push('The migration was cancelled, so the change was not made.')
+  if (o.cancelledMigration && !o.migrationMishap)
+    parts.push('The migration was cancelled, so the change was not made.')
   const leftover =
     run.settings!.variant === 'BOTH_SAFER' && MIGRATIONS[run.settings!.scenario].safer!.leftover
-  if (leftover && (o.cancelledMigration || o.gaveUp)) parts.push(leftover)
+  if (leftover && (o.cancelledMigration || o.gaveUp || o.migrationMishap)) parts.push(leftover)
+  // what went wrong leads: the report first, so that the migration ends up in front of it
+  const mishaps = [o.reportMishap, o.migrationMishap].filter((x) => x !== undefined)
+  for (const { job, how, error } of mishaps) {
+    text = `The ${job} ${how}${job === 'migration' ? ', so the change was not made' : ''}. ${text}`
+    if (error) parts.push(`Postgres said: ${error}.`)
+  }
   if (o.failed) parts.push(`${number(o.failed)} requests failed.`)
   if (o.cancelled) parts.push(`${number(o.cancelled)} requests were cancelled.`)
   if (stepped) parts.push(`You stepped in: you ${run.steppedIn.join(', then ')}.`)
-  return { tone: o.slow || o.gaveUp ? 'jam' : 'over', text, detail: parts.join(' ') }
+  const tone = o.slow || o.gaveUp || mishaps.length ? 'jam' : 'over'
+  return { tone, text, detail: parts.join(' ') }
 }
 
 /** Why two finished runs cannot be set against each other, or undefined if they can. */
@@ -692,9 +733,14 @@ export function compare(before: Run, after: Run): Story {
   // with nothing slow on either side, the slowest request is the only difference there is
   const dull = !a.slow && !b.slow
   const line = (run: Run, o: typeof a, other: Run) =>
-    `${title(run, other)}: ${dull ? `the slowest request took ${duration(o.slowestTime)}` : slowLine(o.slow, o.sent)}${o.gaveUp ? ', and the migration gave up' : ''}.`
+    `${title(run, other)}: ${dull ? `the slowest request took ${duration(o.slowestTime)}` : slowLine(o.slow, o.sent)}${o.gaveUp ? ', and the migration gave up' : ''}${[
+      o.reportMishap,
+      o.migrationMishap,
+    ]
+      .map((x) => (x ? `, and the ${x.job} ${x.how}` : ''))
+      .join('')}.`
   return {
-    tone: a.gaveUp || b.gaveUp ? 'jam' : 'over',
+    tone: [a, b].some((o) => o.gaveUp || o.reportMishap || o.migrationMishap) ? 'jam' : 'over',
     text: `${line(before, a, after)} ${line(after, b, before)}`,
     detail:
       `The same ${number(a.sent)} requests, one run after the other. ` +

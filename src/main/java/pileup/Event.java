@@ -6,7 +6,7 @@ import java.util.Map;
 
 /**
  * One line of a run's log. {@code t} is microseconds since traffic started. Requests are numbered from 1;
- * in a lock sample a backend is named "r12", "report", "migration" or "other".
+ * in a lock sample a backend is named "r12", "report", "migration", "other" (ours, but not named) or "outside".
  */
 @JsonTypeInfo(use = JsonTypeInfo.Id.SIMPLE_NAME, property = "type")
 public sealed interface Event {

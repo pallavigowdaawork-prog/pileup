@@ -1,5 +1,5 @@
 // What the page's address says is selected. It is the only place selections are kept.
-import { MIGRATIONS, type Scenario, type Variant } from './model.ts'
+import { MIGRATIONS, type Scenario, type Story, type Variant } from './model.ts'
 import type { Pick } from './road.ts'
 
 export const url = () => new URLSearchParams(location.search)
@@ -17,7 +17,8 @@ export function remember(changes: Changes, replace = false) {
 
 export function readUrl() {
   const q = url()
-  const id = (key: string) => (q.has(key) ? Number(q.get(key)) : undefined)
+  // an address is not trusted: what is not a number counts as unset
+  const id = (key: string) => (Number.isFinite(Number(q.get(key) ?? NaN)) ? Number(q.get(key)) : undefined)
   const chosen: Pick | undefined =
     q.get('trace') === 'migration'
       ? { kind: 'migration' }
@@ -41,4 +42,17 @@ export function readUrl() {
     lockTimeoutMs: id('lock_timeout') ?? 100,
     retries: id('retries') ?? 6,
   }
+}
+
+/** The sign for an address that asks for a run the server no longer has, when there is no other to show. */
+export function nothingToShow(
+  shown: number | undefined,
+  fetched: unknown,
+  earlier: unknown,
+  latest: number,
+): Story | undefined {
+  // side by side, while the second run is going, the address holds only the first one
+  const gone = fetched === 'gone' || (shown === undefined && earlier === 'gone')
+  if (gone && !latest)
+    return { tone: 'calm', text: 'That run is no longer kept.', detail: 'Start a run to see one.' }
 }

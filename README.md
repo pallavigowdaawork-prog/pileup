@@ -6,7 +6,7 @@ Command-line tools that rehearse a migration under load already exist, [imrkale1
 
 **[Watch recorded runs](https://pallavigowdaawork-prog.github.io/pileup/)**, no setup: each is one real run, played from its log. To send your own traffic and step in while it is stuck, run it yourself.
 
-> **Status, 25 Dec 2026: early version.** The four planned scenarios work: live, played back, and two runs side by side. Next: a second independent test and fresh figures.
+> **Status, 25 Dec 2026: early version.** The four planned scenarios work: live, played back, and two runs side by side. Two independent tests are done and their findings fixed. Next: fresh figures from an idle machine.
 
 ![The same traffic twice. Without lock_timeout the road fills behind the barrier and a queue builds; with it, the barrier drops briefly six times and traffic keeps moving](docs/side-by-side.png)
 

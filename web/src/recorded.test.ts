@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { MIGRATIONS, type Event, type Scenario, type Variant } from './model.ts'
+import { MIGRATIONS, type Event, type Outcome, type Scenario, type Variant } from './model.ts'
 import { choose, refusal, summary, tourLine, tourNext, tourStart } from './recorded.ts'
 import type { Kept } from './runs.ts'
 
@@ -115,4 +115,32 @@ test('every pair of migration and variant has its recording', () => {
     assert.deepEqual(summary(log), k)
     assert.equal(refusal(log), undefined)
   }
+})
+
+test('a run that was interfered with from outside the page is not recorded either', () => {
+  const sample = (t: number, blocked: Record<string, string[]> = {}): Event => ({
+    type: 'Sample',
+    t,
+    took: 900,
+    blocked,
+  })
+  const with_ = (...events: Event[]) => {
+    const all = log({ took: 30_000 })
+    all.splice(-1, 0, ...events)
+    return refusal(all)
+  }
+  const job = (kind: 'REPORT' | 'MIGRATION', outcome: Outcome, attempt = 1): Event[] => [
+    { type: 'JobStarted', t: 1_000, job: kind, attempt },
+    { type: 'JobEnded', t: 2_000, job: kind, attempt, outcome, error: null },
+  ]
+  assert.equal(with_(sample(40_000), ...job('REPORT', 'COMPLETED')), undefined)
+  assert.match(with_(...job('MIGRATION', 'FAILED'))!, /migration ended FAILED/)
+  assert.match(with_(...job('MIGRATION', 'LOCK_TIMEOUT'))!, /migration ended LOCK_TIMEOUT/)
+  // giving up on a try that was not the last is what the safer way does
+  assert.equal(with_(...job('MIGRATION', 'LOCK_TIMEOUT'), ...job('MIGRATION', 'COMPLETED', 2)), undefined)
+  assert.match(with_(...job('REPORT', 'CANCELLED'))!, /report ended CANCELLED/)
+  assert.match(with_(sample(40_000, { migration: ['report', 'outside'] }))!, /outside/)
+  assert.match(with_(sample(40_000, { outside: ['migration'] }))!, /outside/)
+  // a silence with nothing slow anywhere near it
+  assert.match(with_(sample(40_000), sample(400_000))!, /stopped answering/)
 })

@@ -260,6 +260,55 @@ class RunTest {
     }
 
     @Test
+    void aRequestThatLeftLateIsLoggedWithTheTimeItLeft() throws Exception {
+        var run = new Run(DATABASE, quick(Variant.MIGRATION_ONLY));
+        var thread = Thread.ofPlatform().start(run::execute);
+        await(run, e -> e instanceof Event.TrafficStarted);
+        long from;
+        long to;
+        // the sender reads the clock through the log, so holding the log holds back everything that falls due
+        synchronized (run.log()) {
+            from = run.log().now();
+            Thread.sleep(300);
+            to = run.log().now();
+        }
+        thread.join();
+
+        var held = of(run.log().from(0), Event.Due.class).stream().filter(d -> d.t() > from && d.t() < to).toList();
+        assertTrue(!held.isEmpty());
+        for (var due : held) assertTrue(due.sent() >= to, "due at " + due.t() + ", logged as sent at " + due.sent());
+    }
+
+    @Test
+    void theSaferIndexBuildDoesNotBlockUpdates() throws Exception {
+        DATABASE.restore(null);
+        try (var writer = DATABASE.connect(); var builder = DATABASE.connect(); var other = DATABASE.connect();
+             var update = other.createStatement()) {
+            // an open write, which either kind of build has to wait for
+            writer.setAutoCommit(false);
+            writer.createStatement().execute("update orders set status = status where id = 1");
+            var build = Thread.ofPlatform().start(() -> {
+                try {
+                    builder.createStatement().execute(Scenario.INDEX.safer);
+                } catch (SQLException e) {
+                    throw new IllegalStateException(e);
+                }
+            });
+            try {
+                var waiting = "select 1 from pg_stat_activity where datname = current_database() "
+                        + "and wait_event_type = 'Lock' and query like 'create index%'";
+                while (!update.executeQuery(waiting).next()) Thread.sleep(10);
+                update.execute("set lock_timeout = 2000");
+                // behind a plain build this gives up and throws
+                assertEquals(1, update.executeUpdate("update orders set status = status where id = 2"));
+            } finally {
+                writer.rollback();
+                build.join();
+            }
+        }
+    }
+
+    @Test
     void theCheckIsAddedWithoutScanningTheTable() {
         // without this the constraint is checked while the whole table is locked, which is the thing to avoid
         assertTrue(Scenario.NOT_NULL.safer.contains("check (customer_id is not null) not valid;"));
