@@ -4,6 +4,7 @@ import {
   useEffect,
   useRef,
   useState,
+  Fragment,
   type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
@@ -241,7 +242,7 @@ export function Screen({
     </div>
   )
   const stage = (
-    <div className="stage">
+    <div key="stage" className="stage">
       {playback}
       {notices}
       <div className={before ? 'roads two' : 'roads'}>
@@ -285,6 +286,20 @@ export function Screen({
       </div>
     </div>
   )
+  const controls = [
+    <div key="bar" className="bar">
+      {actions}
+      {trace}
+    </div>,
+    <Fragment key="settings">{settings}</Fragment>,
+    note && (
+      <p key="note" className="note">
+        {note}
+      </p>
+    ),
+  ]
+  // on a narrow screen the road comes first, in the page itself, so that Tab goes the way the eye does
+  const narrow = matchMedia('(max-width: 600px)').matches
   return (
     <main>
       <header>
@@ -294,16 +309,7 @@ export function Screen({
       </header>
       {sign(current)}
       {/* the buttons come before the settings, so that choosing lock_timeout cannot move them */}
-      {/* on a narrow screen the style sheet puts the road first */}
-      <div className="desk">
-        <div className="bar">
-          {actions}
-          {trace}
-        </div>
-        {settings}
-        {note && <p className="note">{note}</p>}
-        {stage}
-      </div>
+      <div className="desk">{narrow ? [stage, ...controls] : [...controls, stage]}</div>
       <Legend run={shownRun} compact={!!before} />
       {(shownRun.settings || footnote) && (
         <footer>
@@ -396,14 +402,14 @@ function Heading({
       (running
         ? ' so far.'
         : waiting
-          ? '.'
+          ? ' in the whole run.'
           : `, slowest ${duration((o as ReturnType<typeof outcome>).slowestTime)}.`)
   return (
     <p className="shown">
       <strong>{title(p.final, other.final)}</strong>
       {running ? ', running now' : ''}: {result}
       {spread}
-      {waiting && ` Now ${number(waiting.stuck)} stuck, ${number(waiting.waiting)} waiting.`}
+      {waiting && ` At this moment: ${number(waiting.stuck)} stuck, ${number(waiting.waiting)} waiting.`}
     </p>
   )
 }

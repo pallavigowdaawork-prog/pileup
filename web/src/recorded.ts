@@ -6,7 +6,6 @@ import {
   MIGRATIONS,
   number,
   outcome,
-  SLOW,
   type Event,
   type Scenario,
   type Variant,
@@ -35,12 +34,18 @@ export function refusal(events: Event[]): string | undefined {
   if (run.steppedIn.length) return 'somebody stepped in'
   const unfinished = run.requests.filter((r) => r.outcome !== 'COMPLETED').length
   if (unfinished) return `${unfinished} requests did not complete`
-  const { others, slow } = outcome(run)
+  const { others } = outcome(run)
   if (others.length) return `${others.length} slow requests were not mainly the migration's doing`
-  const stalled = run.requests.some(
-    (r) => r.end! - r.due > SLOW && run.stalls.some((s) => s.from < r.end! && s.to > r.due),
+  for (const job of ['report', 'migration'] as const) {
+    // a lock_timeout on a try before the last one is how the safer way works
+    const last = run[job].at(-1)
+    if (last && last.outcome !== 'COMPLETED') return `the ${job} ended ${last.outcome}`
+  }
+  const outside = events.some(
+    (e) => e.type === 'Sample' && Object.entries(e.blocked).flat(2).includes('outside'),
   )
-  if (slow && stalled) return 'the app or the database stopped answering during a slow request'
+  if (outside) return 'a session from outside this run was waiting or in the way'
+  if (run.stalls.length) return 'the app or the database stopped answering'
   const lag = events.flatMap((e) => (e.type === 'Due' ? [e.sent - e.t] : [])).sort((a, b) => a - b)
   const p99 = lag[Math.min(lag.length - 1, Math.floor(lag.length * 0.99))]
   if (p99 >= 20_000) return `the app sent late: p99 of sent minus due was ${(p99 / 1000).toFixed(1)} ms`

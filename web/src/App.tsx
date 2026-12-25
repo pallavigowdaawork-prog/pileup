@@ -11,7 +11,7 @@ import {
   type Story,
   type Variant,
 } from './model.ts'
-import { readUrl, url } from './address.ts'
+import { nothingToShow, readUrl, url } from './address.ts'
 import {
   call,
   follow,
@@ -94,7 +94,8 @@ export default function App() {
         if (gone) return
         setDown(state.problem ?? undefined)
         // an address that names a run is asking for that one, so nothing is started over it
-        const named = url().has('run') || url().has('compare')
+        const asked = readUrl()
+        const named = asked.shown !== undefined || asked.before !== undefined
         if (state.database && !state.hasRun && !state.running && !named && !liveSource().final.id)
           await start()
       } catch {
@@ -128,6 +129,7 @@ export default function App() {
       : before && finished
         ? compare(before.final, shownRun)
         : narrate(current.run, current.now)
+  const missing = nothingToShow(view.shown, fetched, earlier, run.id)
   const canAgain =
     finished &&
     shownRun.settings?.variant === 'BOTH' &&
@@ -153,7 +155,7 @@ export default function App() {
         detail={`Nothing has arrived from the run for ${Math.round(quietFor())} s.`}
       />
     ) : (
-      <Sign {...story(current)} />
+      <Sign {...(missing ?? story(current))} />
     )
   const settings = (
     <Choices
@@ -271,12 +273,12 @@ export default function App() {
       }
       notices={
         <>
-          {!running && view.shown !== undefined && fetched === 'gone' && (
+          {!missing && !running && view.shown !== undefined && fetched === 'gone' && (
             <p role="alert" className="refused">
               The run this address names is no longer kept{run.id ? ', so the latest one is shown' : ''}.
             </p>
           )}
-          {view.before !== undefined && earlier === 'gone' && (
+          {!missing && view.before !== undefined && earlier === 'gone' && (
             <p role="alert" className="refused">
               The run you were comparing with is no longer kept, so only this one is shown.
             </p>

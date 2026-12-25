@@ -371,9 +371,6 @@ canvas {
   .bar {
     display: contents;
   }
-  .stage {
-    order: -1;
-  }
 }
 footer {
   color: var(--faint);

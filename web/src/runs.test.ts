@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { BEHIND, fold, replay, type Event } from './model.ts'
+import { nothingToShow } from './address.ts'
 import { follow, frame, isRunning, liveSource, playback } from './runs.ts'
 
 let clock = 0
@@ -73,4 +74,12 @@ test('the live picture stays a margin behind, and a run the server no longer has
   assert.equal(isRunning(liveSource().final), false)
   assert.equal(liveSource().final.requests.length, 0)
   stop()
+})
+
+test('an address whose run is gone says so, instead of getting ready for ever', () => {
+  assert.match(nothingToShow(1, 'gone', undefined, 0)!.text, /no longer kept/)
+  // side by side, while the second run is going, the address holds only the first
+  assert.match(nothingToShow(undefined, undefined, 'gone', 0)!.text, /no longer kept/)
+  assert.equal(nothingToShow(5, 'gone', undefined, 9), undefined)
+  assert.equal(nothingToShow(undefined, undefined, undefined, 0), undefined)
 })
