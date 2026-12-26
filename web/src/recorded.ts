@@ -96,7 +96,7 @@ export function tourNext(step: number, at: number, playing: boolean): number | u
 }
 
 export function tourLine(step: number, slow: number, sent: number): string {
-  const what = ['The report by itself', 'The migration by itself', 'Both at once'][step]
+  const what = ['A slow report reading the table, by itself', 'The migration by itself', 'Both at once'][step]
   const result = slow
     ? `${number(slow)} of ${number(sent)} requests wait more than half a second`
     : `none of ${number(sent)} requests waits half a second`
