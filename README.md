@@ -80,7 +80,7 @@ Every request in all 75 runs completed. What the table says:
 
 - A plain index build hardly hurts on this table: updates wait while it is built, none for half a second. `concurrently` removes even that, and takes as long as the report, because it waits for it.
 - Adding the check does not by itself stop the pile-up: with a `lock_timeout` longer than the report, the checked route stalls about as many requests as the plain one, because adding the constraint needs the whole table too. It is the timeout that does it.
-- The type change hurts on its own. How many requests cross half a second varies a lot, from none to 189, because the rewrite holds the lock for about that long or not much longer.
+- The type change hurts on its own. How many requests cross half a second varies a lot, from none to 189, because the rewrite itself took between 0.5 and 1.0 s here, around and above that line.
 - The sampler costs nothing visible: its query takes about 0.5 ms (worst seen 5.5 ms) and the rows with it off match the rows with it on.
 
 The screen never leads with a median or an average: about half of all requests can be fine while the other half wait seconds.

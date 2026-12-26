@@ -61,7 +61,7 @@ test('a bare address opens the tour: report, migration, both', () => {
   assert.equal(tourNext(2, 8_000_000, false), undefined)
   assert.equal(
     tourLine(0, 0, 3261),
-    '1 of 3. The report by itself: none of 3,261 requests waits half a second.',
+    '1 of 3. A slow report reading the table, by itself: none of 3,261 requests waits half a second.',
   )
   assert.equal(
     tourLine(2, 1684, 3261),
