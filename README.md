@@ -6,7 +6,7 @@ Command-line tools that rehearse a migration under load already exist, [imrkale1
 
 **[Watch recorded runs](https://pallavigowdaawork-prog.github.io/pileup/)**, no setup: each is one real run, played from its log. To send your own traffic and step in while it is stuck, run it yourself.
 
-> **Status, 25 Dec 2026: early version.** The four planned scenarios work: live, played back, and two runs side by side. Two independent tests are done and their findings fixed. Next: fresh figures from an idle machine.
+> **Status, 26 Dec 2026: v0.1.0.** The four planned scenarios work: live, played back, and two runs side by side. Two AI agents that did not build it each compared runs with Postgres's own log, and what they found is fixed. No person has reviewed it independently.
 
 ![The same traffic twice. Without lock_timeout the road fills behind the barrier and a queue builds; with it, the barrier drops briefly six times and traffic keeps moving](docs/side-by-side.png)
 
@@ -52,36 +52,36 @@ Each run restores the practice database from a template (dropping it `with (forc
 
 ## Figures
 
-Five rounds, each running every row once, shown as lowest to highest. Measured with the app and Postgres in Docker on one 16-thread Windows 11 machine: `docker compose up -d --build --wait`, then `cd web && node measure.ts`. No browser was driving the app, but the machine was not idle: its processor was about 23 to 31% busy just before, and 17 to 29% during the last round, the run included. Settings: 400 requests a second (seed 1, 3,261 requests), 40 connections, report of 5 s from 1.0 s, migration at 1.5 s; `lock_timeout` 100 ms with 6 retries 1 s apart. "Migration" is the time from its first try to its end.
+Five rounds, each running every row once, shown as lowest to highest. Measured with the app and Postgres in Docker on one 16-thread Windows 11 machine: `docker compose up -d --build --wait`, then `cd web && node measure.ts`. The app had been warmed up with one run and no browser was driving it, but the machine was not idle: its processor was about 18 to 31% busy just before, and a median of 33% (17 to 68%) from start to finish, the runs included. Settings: 400 requests a second (seed 1, 3,261 requests), 40 connections, report of 5 s from 1.0 s, migration at 1.5 s; `lock_timeout` 100 ms with 6 retries 1 s apart. "Migration" is the time from its first try to its end.
 
 | Run | Over 500 ms | Slowest | p99 | Migration |
 |---|---|---|---|---|
-| Report only | 0 | 9 to 40 ms | 3.6 to 5.3 ms | |
-| Add a column, alone | 0 | 10 to 31 ms | 3.5 to 3.8 ms | 2 to 4 ms |
-| Add a column, with report | 1,684 to 1,689 | 4.5 to 4.6 s | 4.5 s | 4.5 to 4.6 s |
-| Add a column, with report, `lock_timeout` | 0 | 102 to 104 ms | 88 ms | 5.5 s |
-| Create an index, alone | 0 | 212 to 244 ms | 4.1 to 7.3 ms | 231 to 262 ms |
-| Create an index, with report | 0 | 232 to 242 ms | 4.4 to 8.3 ms | 251 to 261 ms |
-| Create an index `concurrently`, with report | 0 | 9 to 15 ms | 3.4 to 4.0 ms | 4.5 s |
-| Set `NOT NULL`, alone | 0 | 66 to 79 ms | 4.2 to 7.7 ms | 67 to 80 ms |
-| Set `NOT NULL`, with report | 1,699 to 1,713 | 4.6 s | 4.5 s | 4.6 s |
-| Set `NOT NULL` through a check, with report, `lock_timeout` | 0 | 103 to 106 ms | 86 to 87 ms | 5.6 s |
-| The same check route, `lock_timeout` 10 s | 1,681 to 1,685 | 4.5 s | 4.5 s | 4.6 s |
-| Change a column's type, alone | 91 to 140 | 711 to 818 ms | 630 to 737 ms | 728 to 836 ms |
-| Change a column's type, with report | 1,979 to 2,021 | 5.3 to 5.4 s | 5.2 to 5.3 s | 5.3 to 5.4 s |
-| Report only, sampler off | 0 | 9 to 27 ms | 3.5 to 4.0 ms | |
-| Add a column, with report, sampler off | 1,682 to 1,688 | 4.5 to 4.6 s | 4.5 s | 4.5 to 4.6 s |
+| Report only | 0 | 4 to 11 ms | 2.0 to 4.8 ms | |
+| Add a column, alone | 0 | 3 to 9 ms | 2.0 to 3.9 ms | 2 to 3 ms |
+| Add a column, with report | 1,668 to 1,682 | 4.5 s | 4.4 s | 4.5 s |
+| Add a column, with report, `lock_timeout` | 0 | 101 to 103 ms | 85 to 87 ms | 5.5 s |
+| Create an index, alone | 0 | 105 to 191 ms | 2.1 to 6.3 ms | 125 to 210 ms |
+| Create an index, with report | 0 | 103 to 146 ms | 2.4 to 5.3 ms | 123 to 165 ms |
+| Create an index `concurrently`, with report | 0 | 4 to 9 ms | 2.1 to 4.6 ms | 4.5 s |
+| Set `NOT NULL`, alone | 0 | 32 to 53 ms | 2.2 to 6.0 ms | 33 to 54 ms |
+| Set `NOT NULL`, with report | 1,672 to 1,690 | 4.5 to 4.6 s | 4.5 s | 4.5 to 4.6 s |
+| Set `NOT NULL` through a check, with report, `lock_timeout` | 0 | 101 to 110 ms | 79 to 86 ms | 4.6 to 5.6 s |
+| The same check route, `lock_timeout` 10 s | 1,665 to 1,687 | 4.5 s | 4.4 to 4.5 s | 4.6 s |
+| Change a column's type, alone | 0 to 189 | 486 to 955 ms | 403 to 869 ms | 495 to 964 ms |
+| Change a column's type, with report | 1,829 to 1,942 | 4.9 to 5.2 s | 4.9 to 5.1 s | 5.0 to 5.2 s |
+| Report only, sampler off | 0 | 4 to 8 ms | 2.0 to 4.3 ms | |
+| Add a column, with report, sampler off | 1,667 to 1,684 | 4.5 s | 4.4 s | 4.5 s |
 
 The report-only run was measured once per round, on the add-column setup, and stands for all four migrations.
 
-Runs of "add a column, with report" watched in a browser on the same machine counted 1,681 to 1,746 slow requests, a wider spread than the table's.
+A busier machine counts more: "add a column, with report" has given up to 1,792 slow requests while other work was running. The public page's recordings were made right after these rounds; each is one run, so it can fall just outside a range (its type change with report has 1,819).
 
 Every request in all 75 runs completed. What the table says:
 
 - A plain index build hardly hurts on this table: updates wait while it is built, none for half a second. `concurrently` removes even that, and takes as long as the report, because it waits for it.
 - Adding the check does not by itself stop the pile-up: with a `lock_timeout` longer than the report, the checked route stalls about as many requests as the plain one, because adding the constraint needs the whole table too. It is the timeout that does it.
-- The type change hurts on its own. How many requests cross half a second varies a lot, because the rewrite holds the lock for not much longer than that.
-- The sampler costs nothing visible: its query takes about 0.5 ms (worst seen 8 ms) and the rows with it off match the rows with it on.
+- The type change hurts on its own. How many requests cross half a second varies a lot, from none to 189, because the rewrite holds the lock for about that long or not much longer.
+- The sampler costs nothing visible: its query takes about 0.5 ms (worst seen 5.5 ms) and the rows with it off match the rows with it on.
 
 The screen never leads with a median or an average: about half of all requests can be fine while the other half wait seconds.
 
